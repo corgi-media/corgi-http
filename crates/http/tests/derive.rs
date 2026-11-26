@@ -11,11 +11,11 @@ use std::fmt;
 
 use corgi_http::bytes::Bytes;
 use corgi_http::http::{Method, StatusCode};
-use corgi_http::json::{self, JsonError, StdApi};
+use corgi_http::json::{self, Category, CodecError, JsonError, StdApi};
 use corgi_http::macros::Endpoint;
 use corgi_http::{
     Body, BodyTooLarge, CallError, Endpoint as EndpointTrait, Error, ErrorKind, Request, Response,
-    Transport, UriBuilder,
+    ResponseExt, Transport, UriBuilder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +23,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Endpoint)]
 #[endpoint(GET "/configuration", output = ())]
 struct GetConfig;
+
+#[derive(Endpoint)]
+#[endpoint(GET "/item", output = Item)]
+struct GetStdItem;
 
 // 2. Minimal handwritten / codegen-emitted endpoint using `UriBuilder` + `json::request`.
 struct HandwrittenMovie<'a> {
@@ -305,6 +309,59 @@ async fn executes_default_std_api_custom_sdk_api_and_enforces_byte_limit() {
             assert_eq!(err.kind(), ErrorKind::BodyTooLarge);
             assert_eq!(err.downcast_ref::<BodyTooLarge>().unwrap().limit(), 32);
         }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    const JSON_SECRET: &str = "secret-key";
+    let mismatched_json = StubTransport {
+        status: StatusCode::OK,
+        payload: br#"{"id":"secret-key","title":"X"}"#,
+    };
+
+    // Default `StdApi` redacts scalar values from `Debug` and every `source()` node.
+    let std_err = mismatched_json.execute(&GetStdItem).await.unwrap_err();
+    assert!(!format!("{std_err:?}").contains(JSON_SECRET));
+    assert!(!std_err.to_string().contains(JSON_SECRET));
+    let mut current = core::error::Error::source(&std_err);
+    let mut saw_source = false;
+    while let Some(cause) = current {
+        saw_source = true;
+        assert!(!format!("{cause:?}").contains(JSON_SECRET));
+        assert!(!cause.to_string().contains(JSON_SECRET));
+        current = cause.source();
+    }
+    assert!(saw_source);
+    match std_err {
+        CallError::Endpoint(JsonError::Json(codec)) => {
+            assert_eq!(codec.category(), Category::Data);
+            assert_eq!(codec.line(), 1);
+            assert!(codec.column() > 0);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // `ResponseExt::json()` shares the same redacted `CodecError` diagnostic.
+    let raw_resp = mismatched_json
+        .send(GetStdItem.request().unwrap())
+        .await
+        .unwrap();
+    let ext_err = raw_resp.json::<Item>().await.unwrap_err();
+    assert_eq!(ext_err.kind(), ErrorKind::Body);
+    assert!(!format!("{ext_err:?}").contains(JSON_SECRET));
+    assert!(!ext_err.to_string().contains(JSON_SECRET));
+    let mut current = core::error::Error::source(&ext_err);
+    while let Some(cause) = current {
+        assert!(!format!("{cause:?}").contains(JSON_SECRET));
+        assert!(!cause.to_string().contains(JSON_SECRET));
+        current = cause.source();
+    }
+    let codec = ext_err.downcast_ref::<CodecError>().unwrap();
+    assert_eq!(codec.category(), Category::Data);
+    assert_eq!(codec.line(), 1);
+
+    // Custom `json::Api` continues to receive the raw `serde_json::Error`.
+    match mismatched_json.execute(&ep).await.unwrap_err() {
+        CallError::Endpoint(SdkError::Json(raw)) => assert!(raw.is_data()),
         other => panic!("unexpected error: {other:?}"),
     }
 }

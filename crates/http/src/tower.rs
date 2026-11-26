@@ -1,10 +1,16 @@
 //! Bidirectional adapters between [`Transport`] and [`tower_service::Service`].
 //!
-//! # Readiness semantics
+//! # Readiness and error semantics
 //!
 //! - [`ServiceTransport`] clones the inner `Service` per request and performs `poll_ready`
 //!   immediately followed by `call` on **that same cloned instance**, preserving Tower's readiness
 //!   contract across concurrent requests.
+//! - [`ServiceTransport`] accepts `S::Error: Into<BoxError>` and `B::Error: Into<BoxError>` (such
+//!   as `tower::timeout::Timeout`). Existing [`Error`] values are unboxed intact, and typed timeout
+//!   causes (such as [`std::io::ErrorKind::TimedOut`]) map to [`ErrorKind::Timeout`]. Because the
+//!   `tower` feature depends only on runtime-free `tower-service`, `tower::timeout::error::Elapsed`
+//!   has no typed marker here and maps to [`ErrorKind::Transport`] with the original `Elapsed`
+//!   preserved in [`Error::source`](core::error::Error::source) for [`Error::downcast_ref`].
 //! - [`TransportService`] reports `Poll::Ready(Ok(()))` unconditionally in `poll_ready` because
 //!   [`Transport::send`] expresses concurrency and backpressure inside the returned future rather
 //!   than via pre-flight readiness polling.

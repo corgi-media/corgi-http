@@ -8,6 +8,18 @@
 //! [`Client::send`] returns a response with a potentially streaming [`Body`]. [`Client::execute`]
 //! collects the body up to [`Endpoint::max_response_bytes`] before parsing it.
 //!
+//! # Credential and logging boundaries
+//!
+//! - Marking header values with [`http::HeaderValue::set_sensitive`]`(true)` hides them in
+//!   [`http::HeaderMap`] `Debug` output and disables HTTP/2 header indexing.
+//! - [`UriBuilder`] omits query parameters in `Debug`, [`Body`] and `json::JsonError` omit raw
+//!   payload bytes in `Debug`, and default JSON decode errors report only error category, line, and
+//!   column.
+//! - [`Request`] is an alias for [`http::Request`]; formatting a raw `http::Request` or
+//!   [`http::Uri`] with `Debug` still includes any query parameters present in its URI.
+//! - Redirect and `Referer` policies belong to the underlying client (for example
+//!   `reqwest::ClientBuilder::redirect` and `reqwest::ClientBuilder::referer`).
+//!
 //! # Features
 //!
 //! No features are enabled by default.

@@ -1,18 +1,20 @@
 //! Direct [`Transport`] implementation for [`::reqwest::Client`].
 //!
 //! `corgi-http` enables no default `reqwest` features so applications remain in full control of
-//! TLS (`rustls` vs `native-tls`), HTTP/2, proxies, timeouts, and redirect policies on their own
-//! `reqwest` dependency.
+//! TLS (`rustls` vs `native-tls`), HTTP/2, proxies, timeouts, redirect policy, and `Referer`
+//! header forwarding on their own `reqwest` dependency. By default `reqwest::Client::new()`
+//! follows up to 10 redirects and sets `Referer` across redirects; configure
+//! `reqwest::ClientBuilder::redirect` and `reqwest::ClientBuilder::referer(false)` in the host
+//! application when stricter cross-origin or query-credential isolation is required.
 //!
-//! Transport errors strip the URL from the reqwest cause. If a nested reqwest cause still carries
-//! a URL, only the error kind and message are retained.
+//! Transport and body errors strip the URL from the `reqwest` cause. When an outer wrapper error
+//! or nested `reqwest` cause still retains an immutable URL, only the classified [`ErrorKind`] and
+//! static message are kept.
 
 pub use ::reqwest::Client;
 
-use core::error::Error as _;
-
 use crate::body::{Body, Kind};
-use crate::error::{Error, ErrorKind, is_timeout_error};
+use crate::error::{BoxError, Error, ErrorKind, error_chain, is_timeout_error};
 use crate::transport::Transport;
 use crate::{Request, Response};
 
@@ -52,6 +54,33 @@ pub(crate) fn classify_boxed_reqwest_error(
     }
 }
 
+pub(crate) fn contains_reqwest_url(err: &(dyn core::error::Error + 'static)) -> bool {
+    error_chain(err).any(|cause| {
+        cause
+            .downcast_ref::<::reqwest::Error>()
+            .is_some_and(|req_err| req_err.url().is_some())
+    })
+}
+
+pub(crate) fn sanitize_boxed_source(source: BoxError) -> Option<BoxError> {
+    let source = match source.downcast::<Error>() {
+        Ok(existing) => return Some(Box::new(existing.sanitized())),
+        Err(source) => source,
+    };
+    let source = if source
+        .downcast_ref::<::reqwest::Error>()
+        .is_some_and(|req_err| req_err.url().is_some())
+    {
+        match source.downcast::<::reqwest::Error>() {
+            Ok(reqwest_err) => Box::new(reqwest_err.without_url()) as BoxError,
+            Err(source) => source,
+        }
+    } else {
+        source
+    };
+    (!contains_reqwest_url(source.as_ref())).then_some(source)
+}
+
 fn is_reqwest_timeout(err: &::reqwest::Error) -> bool {
     err.is_timeout() || is_timeout_error(err)
 }
@@ -72,17 +101,7 @@ fn classify_reqwest_error(message: &'static str, err: ::reqwest::Error) -> Error
 }
 
 fn wrap_reqwest_error(kind: ErrorKind, message: &'static str, err: ::reqwest::Error) -> Error {
-    // Reqwest's without_url only changes the outer error, and nested causes are immutable.
-    let mut cause = err.source();
-    while let Some(source) = cause {
-        if source
-            .downcast_ref::<::reqwest::Error>()
-            .is_some_and(|nested| nested.url().is_some())
-        {
-            return Error::new(kind, message);
-        }
-        cause = source.source();
-    }
-
+    // Strip the outer URL before boxing; `Error::wrap` drops the cause if any nested error still
+    // retains an immutable URL.
     Error::wrap(kind, message, err.without_url())
 }

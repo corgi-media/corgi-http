@@ -396,21 +396,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepts_boxed_errors_and_classifies_io_timeouts() {
-        struct TimedOutStream;
-        impl Stream for TimedOutStream {
+    async fn accepts_boxed_errors_and_classifies_io_timeouts_by_type_only() {
+        struct OnceErr<F>(Option<F>);
+        impl<F: FnOnce() -> BoxError + Unpin> Stream for OnceErr<F> {
             type Item = Result<&'static [u8], BoxError>;
 
-            fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-                Poll::Ready(Some(Err(Box::new(std::io::Error::from(
-                    std::io::ErrorKind::TimedOut,
-                )))))
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                Poll::Ready(self.0.take().map(|f| Err(f())))
             }
         }
 
-        let err = Body::from_stream(TimedOutStream).bytes().await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Timeout);
-        assert_eq!(err.to_string(), "body stream timed out");
+        for make_err in [
+            || -> BoxError { Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut)) },
+            || -> BoxError {
+                Box::new(std::io::Error::other(std::io::Error::from(
+                    std::io::ErrorKind::TimedOut,
+                )))
+            },
+        ] {
+            let err = Body::from_stream(OnceErr(Some(make_err)))
+                .bytes()
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Timeout);
+            assert_eq!(err.to_string(), "body stream timed out");
+        }
+
+        #[derive(Debug)]
+        struct Elapsed(());
+        impl fmt::Display for Elapsed {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("request timed out")
+            }
+        }
+        impl core::error::Error for Elapsed {}
+
+        let lookalike = Body::from_stream(OnceErr(Some(|| -> BoxError { Box::new(Elapsed(())) })))
+            .bytes()
+            .await
+            .unwrap_err();
+        assert_eq!(lookalike.kind(), ErrorKind::Body);
+        assert_eq!(lookalike.to_string(), "body stream failed");
+        assert!(lookalike.downcast_ref::<Elapsed>().is_some());
     }
 
     #[tokio::test]

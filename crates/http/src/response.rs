@@ -65,8 +65,13 @@ impl ResponseExt for Response<Body> {
         } else {
             &bytes[..]
         };
-        let value = serde_json::from_slice(slice)
-            .map_err(|err| Error::wrap(ErrorKind::Body, "failed to decode JSON response", err))?;
+        let value = serde_json::from_slice(slice).map_err(|err| {
+            Error::wrap(
+                ErrorKind::Body,
+                "failed to decode JSON response",
+                crate::json::CodecError::from(err),
+            )
+        })?;
         Ok((parts, value))
     }
 

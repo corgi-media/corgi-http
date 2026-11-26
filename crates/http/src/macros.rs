@@ -48,7 +48,8 @@
 //! - `#[endpoint(header = "header-name")]` or `#[endpoint(header = "header-name", sensitive)]`:
 //!   single `Display` value or `Option<T>` request header (`authorization`,
 //!   `proxy-authorization`, `cookie`, `set-cookie`, and `x-api-key` are marked sensitive
-//!   automatically).
+//!   automatically via [`http::HeaderValue::set_sensitive`], hiding their values in `HeaderMap`
+//!   `Debug` output and disabling HTTP/2 header indexing).
 //! - `#[endpoint(body)]`: at most one `serde::Serialize` field encoded as `application/json`.
 
 pub use corgi_http_macros::Endpoint;

@@ -384,131 +384,170 @@ async fn reqwest_redirect_errors_hide_nested_urls() {
     assert!(core::error::Error::source(&error).is_none());
 }
 
+async fn read_request_line(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 4096 {
+        match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let line_end = buf
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(buf.len());
+    buf.truncate(line_end);
+    buf
+}
+
+async fn spawn_partial_body_server() -> SocketAddr {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let request_line = read_request_line(&mut socket).await;
+                let is_truncate = request_line.starts_with(b"GET /truncate ")
+                    || request_line.starts_with(b"GET /truncate?");
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nx-stage: headers-received\r\ncontent-length: 64\r\n\r\npart",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+                if is_truncate {
+                    let _ = socket.shutdown().await;
+                } else {
+                    core::future::pending::<()>().await;
+                }
+            });
+        }
+    });
+
+    addr
+}
+
+fn assert_error_chain_redacts(err: &(dyn core::error::Error + 'static), secret: &str) {
+    assert!(!format!("{err:?}").contains(secret));
+    assert!(!err.to_string().contains(secret));
+    let mut current = err.source();
+    while let Some(cause) = current {
+        assert!(!format!("{cause:?}").contains(secret));
+        assert!(!cause.to_string().contains(secret));
+        current = cause.source();
+    }
+}
+
 #[tokio::test]
 async fn reqwest_body_stream_errors_classify_timeout_and_hide_urls() {
     use core::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let addr = spawn_partial_body_server().await;
     let key = "body-stream-test-key";
 
-    let trunc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let trunc_addr = trunc_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        if let Ok((mut socket, _)) = trunc_listener.accept().await {
-            let mut buf = [0u8; 256];
-            let _ = socket.read(&mut buf).await;
-            let _ = socket
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\npart")
-                .await;
-        }
-    });
-
+    // 1. Truncated response body after confirmed headers maps to `ErrorKind::Body` and strips URL,
+    //    bounded by an explicit test-level deadline.
     let client = Client::new(reqwest::Client::builder().no_proxy().build().unwrap());
-    let trunc_req = Request::get(format!("http://{trunc_addr}/truncated?api_key={key}"))
-        .body(Body::empty())
-        .unwrap();
-    let trunc_err = client
-        .send(trunc_req)
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap_err();
+    let trunc_err = tokio::time::timeout(Duration::from_secs(5), async {
+        let trunc_req = Request::get(format!("http://{addr}/truncate?api_key={key}"))
+            .body(Body::empty())
+            .unwrap();
+        let trunc_resp = client.send(trunc_req).await.unwrap();
+        assert_eq!(trunc_resp.status(), StatusCode::OK);
+        assert_eq!(trunc_resp.headers()["x-stage"], "headers-received");
+        trunc_resp.bytes().await.unwrap_err()
+    })
+    .await
+    .expect("truncate exchange must complete before deadline");
     assert_eq!(trunc_err.kind(), ErrorKind::Body);
-    assert!(!format!("{trunc_err:?}").contains(key));
+    assert_error_chain_redacts(&trunc_err, key);
     let source = trunc_err.downcast_ref::<reqwest::Error>().unwrap();
     assert!(source.url().is_none());
-    assert!(!source.to_string().contains(key));
 
-    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stall_addr = stall_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        if let Ok((mut socket, _)) = stall_listener.accept().await {
-            let mut buf = [0u8; 256];
-            let _ = socket.read(&mut buf).await;
-            let _ = socket
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\npart")
-                .await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    });
+    // Segmented TCP writes on the request line still match `/truncate` and close cleanly.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut raw_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        raw_stream.write_all(b"GET ").await.unwrap();
+        raw_stream.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        raw_stream
+            .write_all(
+                format!("/truncate?api_key={key} HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut raw_resp = Vec::new();
+        raw_stream.read_to_end(&mut raw_resp).await.unwrap();
+        assert!(raw_resp.ends_with(b"\r\n\r\npart"));
+    })
+    .await
+    .expect("segmented truncate request must close without stalling");
 
-    let timeout_client = Client::new(
-        reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_millis(50))
-            .build()
-            .unwrap(),
-    );
-    let stall_req = Request::get(format!("http://{stall_addr}/stall?api_key={key}"))
-        .body(Body::empty())
-        .unwrap();
-    let stall_err = timeout_client
-        .send(stall_req)
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap_err();
-    assert_eq!(stall_err.kind(), ErrorKind::Timeout);
-    assert_eq!(stall_err.to_string(), "body stream timed out");
-    assert!(!format!("{stall_err:?}").contains(key));
-
-    let read_stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let read_stall_addr = read_stall_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = read_stall_listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 256];
-                let _ = socket.read(&mut buf).await;
-                let _ = socket
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n",
-                    )
-                    .await;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                let _ = socket.write_all(b"{\"path\":").await;
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            });
-        }
-    });
-
+    // 2. Total timeout and read timeout after confirmed headers map to `ErrorKind::Timeout`.
     for raw_client in [
         reqwest::Client::builder()
             .no_proxy()
-            .read_timeout(Duration::from_millis(40))
+            .timeout(Duration::from_millis(500))
             .build()
             .unwrap(),
         reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .read_timeout(Duration::from_millis(40))
+            .read_timeout(Duration::from_millis(250))
+            .build()
+            .unwrap(),
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_millis(250))
             .build()
             .unwrap(),
     ] {
-        let client = Client::new(raw_client.clone());
-        let req = Request::get(format!(
-            "http://{read_stall_addr}/movies/550?lang=en&api_key={key}"
-        ))
-        .body(Body::empty())
-        .unwrap();
-        let err = client.send(req).await.unwrap().bytes().await.unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Timeout);
-        assert_eq!(err.to_string(), "body stream timed out");
-        assert!(!format!("{err:?}").contains(key));
+        let stall_err = tokio::time::timeout(Duration::from_secs(5), async {
+            let client = Client::new(raw_client);
+            let stall_req = Request::get(format!("http://{addr}/stall?api_key={key}"))
+                .body(Body::empty())
+                .unwrap();
+            let stall_resp = client.send(stall_req).await.unwrap();
+            assert_eq!(stall_resp.status(), StatusCode::OK);
+            assert_eq!(stall_resp.headers()["x-stage"], "headers-received");
+            stall_resp.bytes().await.unwrap_err()
+        })
+        .await
+        .expect("stall timeout case must complete before test deadline");
+        assert_eq!(stall_err.kind(), ErrorKind::Timeout);
+        assert_eq!(stall_err.to_string(), "body stream timed out");
+        assert_error_chain_redacts(&stall_err, key);
+    }
 
-        // Direct `http::Response<reqwest::Body>::map(Body::new)` also classifies read timeouts.
-        let raw_resp = raw_client
-            .get(format!("http://{read_stall_addr}/raw?api_key={key}"))
+    // 3. Direct `http::Response<reqwest::Body>::map(Body::new)` also classifies post-header read
+    //    timeout after headers are confirmed.
+    let direct_err = tokio::time::timeout(Duration::from_secs(5), async {
+        let direct_raw = reqwest::Client::builder()
+            .no_proxy()
+            .read_timeout(Duration::from_millis(250))
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/stall?api_key={key}"))
             .send()
             .await
             .unwrap();
-        let http_resp: http::Response<reqwest::Body> = raw_resp.into();
-        let direct_err = http_resp.map(Body::new).bytes().await.unwrap_err();
-        assert_eq!(direct_err.kind(), ErrorKind::Timeout);
-        assert_eq!(direct_err.to_string(), "body stream timed out");
-        assert!(!format!("{direct_err:?}").contains(key));
-    }
+        let http_resp: http::Response<reqwest::Body> = direct_raw.into();
+        assert_eq!(http_resp.status(), StatusCode::OK);
+        assert_eq!(http_resp.headers()["x-stage"], "headers-received");
+        http_resp.map(Body::new).bytes().await.unwrap_err()
+    })
+    .await
+    .expect("direct stall timeout case must complete before test deadline");
+    assert_eq!(direct_err.kind(), ErrorKind::Timeout);
+    assert_eq!(direct_err.to_string(), "body stream timed out");
+    assert_error_chain_redacts(&direct_err, key);
 }
 
 #[tokio::test]
@@ -566,14 +605,28 @@ async fn tower_service_and_transport_round_trip_with_readiness() {
 }
 
 #[tokio::test]
-async fn tower_timeout_and_boxed_body_errors_work_with_service_transport() {
+async fn tower_timeout_typed_io_timeout_and_wrapped_reqwest_url_redaction() {
     use core::time::Duration;
     use tower::timeout::Timeout;
 
-    // 1. `tower::timeout::Timeout` (`Error = tower::BoxError`) passes directly to `ServiceTransport`
-    //    and classifies request timeouts as `ErrorKind::Timeout`.
+    #[derive(Debug)]
+    struct Wrapped<E>(E);
+    impl<E: fmt::Display> fmt::Display for Wrapped<E> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("outer wrapper error")
+        }
+    }
+    impl<E: core::error::Error + 'static> core::error::Error for Wrapped<E> {
+        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    // 1. Real `tower::timeout::Timeout` (`Error = tower::BoxError`) compiles with `ServiceTransport`.
+    //    Without a runtime-coupled `tower` timeout dependency, `Elapsed` maps to `Transport` while
+    //    preserving `Elapsed` in `source()` for `downcast_ref`.
     let slow_svc = tower::service_fn(|_req: Request| async {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        core::future::pending::<()>().await;
         Ok::<_, Infallible>(
             http::Response::builder()
                 .status(StatusCode::OK)
@@ -588,20 +641,24 @@ async fn tower_timeout_and_boxed_body_errors_work_with_service_transport() {
     let req = Request::get("http://example.invalid/slow")
         .body(Body::empty())
         .unwrap();
-    let timeout_err = timed_client.send(req).await.unwrap_err();
-    assert_eq!(timeout_err.kind(), ErrorKind::Timeout);
-    assert_eq!(timeout_err.to_string(), "tower service timed out");
+    let tower_elapsed_err = timed_client.send(req).await.unwrap_err();
+    assert_eq!(tower_elapsed_err.kind(), ErrorKind::Transport);
+    assert_eq!(tower_elapsed_err.to_string(), "tower service call failed");
     assert!(
-        timeout_err
+        tower_elapsed_err
             .downcast_ref::<tower::timeout::error::Elapsed>()
             .is_some()
     );
 
-    // 2. Inner `corgi_http::Error` boxed into `tower::BoxError` by `Timeout` unboxes back intact.
+    // 2. Existing `corgi_http::Error` (kind + cause) boxed by `Timeout` is preserved verbatim.
     struct AuthFailTransport;
     impl Transport for AuthFailTransport {
         async fn send(&self, _request: Request) -> Result<Response, Error> {
-            Err(Error::new(ErrorKind::Auth, "missing credentials"))
+            Err(Error::wrap(
+                ErrorKind::Auth,
+                "missing credentials",
+                AuthReject::UntrustedHost,
+            ))
         }
     }
     let wrapped_auth = Client::new(ServiceTransport::new(Timeout::new(
@@ -614,40 +671,238 @@ async fn tower_timeout_and_boxed_body_errors_work_with_service_transport() {
     let auth_err = wrapped_auth.send(auth_req).await.unwrap_err();
     assert_eq!(auth_err.kind(), ErrorKind::Auth);
     assert_eq!(auth_err.to_string(), "missing credentials");
+    assert_eq!(
+        auth_err.downcast_ref::<AuthReject>(),
+        Some(&AuthReject::UntrustedHost)
+    );
 
-    // 3. Response body with `Error = tower::BoxError` timing out after headers classifies as `Timeout`.
-    struct StalledBoxedBody;
-    impl http_body::Body for StalledBoxedBody {
+    // 3. Direct and `io::Error::other`-wrapped `TimedOut` map to `ErrorKind::Timeout`; lookalike
+    //    text errors are never misclassified.
+    #[derive(Debug)]
+    struct Elapsed(());
+    impl fmt::Display for Elapsed {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("request timed out")
+        }
+    }
+    impl core::error::Error for Elapsed {}
+
+    for use_other in [false, true] {
+        let svc = tower::service_fn(move |_req: Request| async move {
+            let base = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            let err: tower::BoxError = if use_other {
+                Box::new(std::io::Error::other(base))
+            } else {
+                Box::new(base)
+            };
+            Err::<Response, _>(err)
+        });
+        let c = Client::new(ServiceTransport::new(svc));
+        let r = Request::get("http://example.invalid/io-timeout")
+            .body(Body::empty())
+            .unwrap();
+        let e = c.send(r).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Timeout);
+        assert_eq!(e.to_string(), "tower service timed out");
+    }
+
+    let lookalike_svc = tower::service_fn(|_req: Request| async {
+        let err: tower::BoxError = Box::new(Elapsed(()));
+        Err::<Response, _>(err)
+    });
+    let lookalike_err = Client::new(ServiceTransport::new(lookalike_svc))
+        .send(
+            Request::get("http://example.invalid/lookalike")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(lookalike_err.kind(), ErrorKind::Transport);
+    assert!(lookalike_err.downcast_ref::<Elapsed>().is_some());
+
+    // 4. Wrapped `reqwest::Error` carrying a URL is redacted in both `ServiceTransport` and `Body`,
+    //    while safe causes without a URL remain downcastable.
+    let secret = "wrapped-reqwest-secret";
+    let builder_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let make_url_reqwest_err = || {
+        let err = builder_client
+            .get(format!("mailto:user@example.org?api_key={secret}"))
+            .build()
+            .unwrap_err();
+        assert!(err.url().is_some());
+        err
+    };
+
+    let wrapped_url_svc = tower::service_fn({
+        let builder_client = builder_client.clone();
+        move |_req: Request| {
+            let err = builder_client
+                .get(format!("mailto:user@example.org?api_key={secret}"))
+                .build()
+                .unwrap_err();
+            async move { Err::<Response, tower::BoxError>(Box::new(Wrapped(err))) }
+        }
+    });
+    let svc_err = Client::new(ServiceTransport::new(wrapped_url_svc))
+        .send(
+            Request::get("http://example.invalid/wrapped")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(svc_err.kind(), ErrorKind::Transport);
+    assert_eq!(svc_err.to_string(), "tower service call failed");
+    assert_error_chain_redacts(&svc_err, secret);
+    assert!(core::error::Error::source(&svc_err).is_none());
+
+    struct SingleErrBody<E>(Option<E>);
+    impl<E: Into<corgi_http::BoxError> + Unpin> http_body::Body for SingleErrBody<E> {
         type Data = Bytes;
-        type Error = tower::BoxError;
+        type Error = E;
 
         fn poll_frame(
-            self: Pin<&mut Self>,
+            mut self: Pin<&mut Self>,
             _: &mut Context<'_>,
         ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-            Poll::Ready(Some(Err(Box::new(tower::timeout::error::Elapsed::new()))))
+            Poll::Ready(self.0.take().map(Err))
         }
     }
 
-    let body_timeout_svc = tower::service_fn(|_req: Request| async {
-        Ok::<_, tower::BoxError>(
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .body(StalledBoxedBody)
-                .unwrap(),
-        )
-    });
-    let body_client = Client::new(ServiceTransport::new(body_timeout_svc));
-    let body_req = Request::get("http://example.invalid/stream")
-        .body(Body::empty())
-        .unwrap();
-    let body_err = body_client
-        .send(body_req)
-        .await
-        .unwrap()
+    let body_wrapped_err = Body::new(SingleErrBody(Some(Wrapped(make_url_reqwest_err()))))
         .bytes()
         .await
         .unwrap_err();
-    assert_eq!(body_err.kind(), ErrorKind::Timeout);
-    assert_eq!(body_err.to_string(), "body stream timed out");
+    assert_eq!(body_wrapped_err.kind(), ErrorKind::Body);
+    assert_eq!(body_wrapped_err.to_string(), "body stream failed");
+    assert_error_chain_redacts(&body_wrapped_err, secret);
+    assert!(core::error::Error::source(&body_wrapped_err).is_none());
+
+    let io_other_url_err = Body::new(SingleErrBody(Some(std::io::Error::other(
+        make_url_reqwest_err(),
+    ))))
+    .bytes()
+    .await
+    .unwrap_err();
+    assert_eq!(io_other_url_err.kind(), ErrorKind::Body);
+    assert_error_chain_redacts(&io_other_url_err, secret);
+    assert!(core::error::Error::source(&io_other_url_err).is_none());
+
+    let safe_wrapped = Body::new(SingleErrBody(Some(Wrapped(
+        make_url_reqwest_err().without_url(),
+    ))))
+    .bytes()
+    .await
+    .unwrap_err();
+    assert_eq!(safe_wrapped.kind(), ErrorKind::Body);
+    assert!(
+        safe_wrapped
+            .downcast_ref::<Wrapped<reqwest::Error>>()
+            .is_some()
+    );
+
+    // 5. Causes already wrapped inside `corgi_http::Error` preserve kind and message while
+    //    stripping direct `reqwest::Error` URLs or dropping un-redactable nested chains (both on
+    //    `Error::wrap` directly and when passed through `Body` / `ServiceTransport`).
+    let direct_wrapped = Error::wrap(
+        ErrorKind::Middleware,
+        "prewrapped direct reqwest",
+        make_url_reqwest_err(),
+    );
+    assert_error_chain_redacts(&direct_wrapped, secret);
+    let prewrapped_direct = Body::new(SingleErrBody(Some(direct_wrapped)))
+        .bytes()
+        .await
+        .unwrap_err();
+    assert_eq!(prewrapped_direct.kind(), ErrorKind::Middleware);
+    assert_eq!(prewrapped_direct.to_string(), "prewrapped direct reqwest");
+    assert_error_chain_redacts(&prewrapped_direct, secret);
+    let stripped_cause = prewrapped_direct.downcast_ref::<reqwest::Error>().unwrap();
+    assert!(stripped_cause.url().is_none());
+
+    let prewrapped_nested = Body::new(SingleErrBody(Some(Error::wrap(
+        ErrorKind::Middleware,
+        "prewrapped wrapped reqwest",
+        Wrapped(make_url_reqwest_err()),
+    ))))
+    .bytes()
+    .await
+    .unwrap_err();
+    assert_eq!(prewrapped_nested.kind(), ErrorKind::Middleware);
+    assert_eq!(prewrapped_nested.to_string(), "prewrapped wrapped reqwest");
+    assert_error_chain_redacts(&prewrapped_nested, secret);
+    assert!(core::error::Error::source(&prewrapped_nested).is_none());
+
+    let prewrapped_svc = tower::service_fn({
+        let builder_client = builder_client.clone();
+        move |_req: Request| {
+            let err = builder_client
+                .get(format!("mailto:user@example.org?api_key={secret}"))
+                .build()
+                .unwrap_err();
+            async move {
+                Err::<Response, tower::BoxError>(Box::new(Error::wrap(
+                    ErrorKind::Auth,
+                    "prewrapped service auth error",
+                    Wrapped(err),
+                )))
+            }
+        }
+    });
+    let prewrapped_svc_err = Client::new(ServiceTransport::new(prewrapped_svc))
+        .send(
+            Request::get("http://example.invalid/prewrapped")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(prewrapped_svc_err.kind(), ErrorKind::Auth);
+    assert_eq!(
+        prewrapped_svc_err.to_string(),
+        "prewrapped service auth error"
+    );
+    assert_error_chain_redacts(&prewrapped_svc_err, secret);
+    assert!(core::error::Error::source(&prewrapped_svc_err).is_none());
+
+    // 6. Deep alternating `io::Error::other` + wrapper chains visit each layer linearly.
+    #[derive(Debug)]
+    struct CountingWrapper {
+        calls: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+        inner: corgi_http::BoxError,
+    }
+    impl fmt::Display for CountingWrapper {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("counting wrapper")
+        }
+    }
+    impl core::error::Error for CountingWrapper {
+        fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+            self.calls
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            Some(self.inner.as_ref())
+        }
+    }
+
+    let source_calls = std::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let mut deep_chain: corgi_http::BoxError = Box::new(make_url_reqwest_err());
+    for _ in 0..6 {
+        deep_chain = Box::new(CountingWrapper {
+            calls: std::sync::Arc::clone(&source_calls),
+            inner: deep_chain,
+        });
+        deep_chain = Box::new(std::io::Error::other(deep_chain));
+    }
+    let deep_err = Body::new(SingleErrBody(Some(deep_chain)))
+        .bytes()
+        .await
+        .unwrap_err();
+    assert_error_chain_redacts(&deep_err, secret);
+    assert!(core::error::Error::source(&deep_err).is_none());
+    assert_eq!(
+        source_calls.load(core::sync::atomic::Ordering::Relaxed),
+        12,
+        "6 wrapper layers across timeout check + URL check must each be visited once per pass"
+    );
 }

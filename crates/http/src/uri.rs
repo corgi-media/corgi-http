@@ -9,8 +9,10 @@ use http::header::HeaderValue;
 /// Value-chaining builder for URI paths and queries with RFC 3986 percent-encoding.
 ///
 /// HTTP endpoints use origin-form targets (`/path?query`). The builder also accepts the HTTP
-/// asterisk-form target (`*`). `Debug` formatting omits query parameters so credentials passed in
-/// query strings are not written to logs.
+/// asterisk-form target (`*`). `Debug` formatting on `UriBuilder` omits query parameters so
+/// credentials passed in query strings are not written to logs; once built into an [`http::Uri`]
+/// or placed on a [`Request`](crate::Request), `http::Uri`'s own `Debug` output includes the full
+/// path and query.
 ///
 /// Hand-written endpoints, `#[derive(Endpoint)]`, and future code generators target `UriBuilder`
 /// directly so no private runtime glue is needed.
