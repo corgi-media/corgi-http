@@ -1,0 +1,54 @@
+<!-- Read when: Understanding why a contract has its shape, or proposing a change. -->
+# Decisions
+
+Append-only. Supersede an entry by adding a new entry that names it.
+
+## 2026-11-25 Unified library crate plus proc-macro crate
+Decision: Ship `corgi-http` (contracts, `Client`, `Body`, `Error`, `UriBuilder`, feature-gated client impls) alongside `corgi-http-macros`, reserving `crates/*` for future `codegen`.
+Reason: Co-locating `Transport` and optional `reqwest`/`hyper` features allows direct foreign trait impls without wrapper structs while keeping SDK dependency graphs runtime-free.
+Rejected: Five- or six-crate splits that force orphan-rule wrapper types (`ReqwestTransport`) and multi-crate `[patch.crates-io]` ceremony.
+
+## 2026-11-25 First-class erased Client for AppState and plugins
+Decision: Expose `Client` (`Arc`-backed erased `Transport`) with inherent `with`, `send`, and `execute` methods, and put `execute` directly on `Transport` rather than a separate free function.
+Reason: Host servers store `Client` in `AppState` with zero generic parameters, and plugins derive scoped child `Client`s (`BaseUrl` + `Auth`) sharing the host connection pool while retaining full streaming upload/download support.
+Rejected: Separate `BoxTransport` names or `Transport<B>` body type parameters that lose streaming uploads once erased.
+
+## 2026-11-25 Dual-mode concrete Body
+Decision: Represent request and response bodies with a single concrete `Body` backed by `Once(Bytes)` for in-memory payloads and `Stream(BoxBody)` (via `SyncWrapper`) for streams.
+Reason: In-memory payloads stay zero-allocation, synchronously inspectable (`as_bytes`), and `O(1)` clonable (`try_clone`), while `!Sync`/`!Unpin` streaming uploads and downloads share the same `Request`/`Response` types.
+Rejected: Associated `Transport::Body` generics that infect middleware stacks and block streaming requests.
+
+## 2026-11-25 Concrete HTTP Error with ErrorKind plus typed CallError
+Decision: Unify transport, middleware, and body failures in concrete `Error` (`ErrorKind` + `downcast_ref`), and return `CallError<E::Error>` (`Endpoint(E)` | `Http(Error)`) from `execute`.
+Reason: Any middleware (`BaseUrl`, `Auth`, rate limiters) can fail with typed causes without nested `StackError<M1, StackError<M2, T>>` generics, while SDK domain errors remain unboxed.
+Rejected: Preserving `T::Error` unchanged in `Middleware` or proliferating eight nested error enums.
+
+## 2026-11-25 Bounded response buffering by default
+Decision: Enforce `DEFAULT_MAX_RESPONSE_BYTES` (16 MiB, overridable per `Endpoint::max_response_bytes`) incrementally during frame collection for both 2xx and error responses, failing with `ErrorKind::BodyTooLarge`.
+Reason: Prevents unbounded memory growth from oversized or streaming upstream responses before `Endpoint::parse` runs.
+Rejected: Unbounded `collect()` or trusting `Content-Length` headers without counting streamed bytes.
+
+## 2026-11-25 Value-chaining UriBuilder and default StdApi
+Decision: Make `UriBuilder` value-chaining, provide `json::request` plus default `json::StdApi`, and use positional `#[endpoint(METHOD "/path", output = Type)]` with optional `api = ...`.
+Reason: Handwritten endpoints drop to three lines, lightweight plugins define derived endpoints with zero `Api` boilerplate, and full SDKs still plug in custom error parsers via `api = ...`.
+Rejected: Requiring 40 lines of custom `json::Api` boilerplate for simple endpoints or verbose `method = ..., path = ...` attributes.
+
+## 2026-11-25 Sans-IO origin-form endpoints and single-step BaseUrl
+Decision: `Endpoint::request` emits RFC 9112 origin-form URIs only; `BaseUrl::new` accepts `&str` or `Uri` in one step and rejects non-origin-form requests without invoking the inner transport.
+Reason: Keeps endpoints deterministic for offline fixture tests, removes two-step URI parsing at call sites, and blocks credential leakage to attacker-supplied authorities.
+Rejected: Silently overwriting existing request schemes/authorities in `BaseUrl`.
+
+## 2026-11-25 Reqwest, hyper, and tower integrations
+Decision: Implement `Transport` directly on `::reqwest::Client` (`reqwest` feature, `default-features = false`) and `hyper_util::client::legacy::Client<C, Body>` (`hyper` feature), plus `tower` adapters preserving per-clone `poll_ready` -> `call`.
+Reason: Proves `Transport` across independent HTTP stacks while leaving TLS, HTTP/2, proxy, and redirect policy to the host application.
+Rejected: Mirroring TLS feature flags inside `corgi-http` or pre-configuring client timeouts/redirects.
+
+## 2026-11-25 Macro UI snapshot scope
+Decision: `crates/http/tests/ui` snapshots only `syn::Error` diagnostics emitted by `corgi-http-macros`, not compiler trait-bound wording on expanded code.
+Reason: Compiler diagnostic phrasing evolves across Rust releases whereas macro-emitted errors are deterministic.
+Rejected: Snapshotting rustc trait errors that break CI on toolchain upgrades.
+
+## 2026-11-26 Redact credentials from Debug and transport error surfaces
+Decision: Omit raw payloads in `JsonError::Status` `Debug`, strip URLs from `reqwest` transport and body-stream errors (dropping nested causes that still retain a URL), redact query strings in `UriBuilder` `Debug`, reject `userinfo` in `BaseUrl::new` (`InvalidBaseUrl::HasUserInfo`), and mark credential headers sensitive in `#[derive(Endpoint)]`.
+Reason: Upstream APIs frequently pass keys in query parameters, headers, or echoed error payloads; redacting them prevents accidental secret exposure in logs and panic traces.
+Rejected: Relying solely on `reqwest::Error::without_url()` (which leaves nested `source` errors and streaming `Body` errors unredacted) or permitting `user:pass@host` in `BaseUrl`.

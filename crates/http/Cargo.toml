@@ -1,0 +1,65 @@
+[package]
+name = "corgi-http"
+description = "Transport-agnostic HTTP contracts, body primitives, middleware, and endpoint derive."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = []
+json = ["dep:serde", "dep:serde_json"]
+macros = ["json", "dep:corgi-http-macros"]
+reqwest = ["dep:reqwest"]
+hyper = ["dep:hyper", "dep:hyper-util"]
+tower = ["dep:tower-service"]
+
+[dependencies]
+bytes.workspace = true
+corgi-http-macros = { workspace = true, optional = true }
+futures-core.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+pin-project-lite.workspace = true
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sync_wrapper.workspace = true
+tower-service = { workspace = true, optional = true }
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+trybuild.workspace = true
+
+[lints]
+workspace = true
+
+[[example]]
+name = "reqwest"
+required-features = ["macros", "reqwest"]
+
+[[example]]
+name = "hyper"
+required-features = ["macros", "hyper"]
+
+[[test]]
+name = "derive"
+required-features = ["macros"]
+
+[[test]]
+name = "transports"
+required-features = ["macros", "reqwest", "hyper", "tower"]
+
+[[test]]
+name = "ui"
+required-features = ["macros"]

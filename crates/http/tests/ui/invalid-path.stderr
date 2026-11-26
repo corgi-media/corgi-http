@@ -1,0 +1,5 @@
+error: endpoint path must start with `/`
+ --> tests/ui/invalid-path.rs:4:16
+  |
+4 | #[endpoint(GET "missing-leading-slash?x=1", output = ())]
+  |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^

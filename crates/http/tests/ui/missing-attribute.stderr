@@ -1,0 +1,5 @@
+error: expected #[endpoint(METHOD "/path", output = Type [, api = path::to::Api, max_response_bytes = N])]
+ --> tests/ui/missing-attribute.rs:4:8
+  |
+4 | struct MissingEndpointAttr;
+  |        ^^^^^^^^^^^^^^^^^^^

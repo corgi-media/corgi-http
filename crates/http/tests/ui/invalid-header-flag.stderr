@@ -1,0 +1,5 @@
+error: expected `sensitive` after `header = "..."`
+ --> tests/ui/invalid-header-flag.rs:6:36
+  |
+6 |     #[endpoint(header = "x-token", bogus)]
+  |                                    ^^^^^

@@ -1,0 +1,245 @@
+//! Public, SemVer-stable URI path, query, and header encoding primitives shared by manual
+//! [`Endpoint`](crate::Endpoint) implementations, `#[derive(Endpoint)]`, and code generators.
+
+use core::fmt::{self, Display, Write};
+
+use http::Uri;
+use http::header::HeaderValue;
+
+/// Value-chaining builder for URI paths and queries with RFC 3986 percent-encoding.
+///
+/// HTTP endpoints use origin-form targets (`/path?query`). The builder also accepts the HTTP
+/// asterisk-form target (`*`). `Debug` formatting omits query parameters so credentials passed in
+/// query strings are not written to logs.
+///
+/// Hand-written endpoints, `#[derive(Endpoint)]`, and future code generators target `UriBuilder`
+/// directly so no private runtime glue is needed.
+#[derive(Default, Clone)]
+#[must_use]
+pub struct UriBuilder {
+    text: String,
+    has_query: bool,
+}
+
+impl fmt::Debug for UriBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (path, has_query) = match self.text.split_once('?') {
+            Some((path, _)) => (path, true),
+            None => (self.text.as_str(), self.has_query),
+        };
+        f.debug_struct("UriBuilder")
+            .field("path", &path)
+            .field("has_query", &has_query)
+            .finish()
+    }
+}
+
+impl UriBuilder {
+    /// Starts an origin-form URI with a pre-validated literal path prefix such as `"/movie/"`.
+    pub fn new(literal_prefix: &str) -> Self {
+        Self {
+            text: literal_prefix.to_owned(),
+            has_query: literal_prefix.contains('?'),
+        }
+    }
+
+    /// Appends a literal URI path fragment without encoding (for example `"/credits"`).
+    pub fn literal(mut self, part: &str) -> Self {
+        self.has_query |= part.contains('?');
+        self.text.push_str(part);
+        self
+    }
+
+    /// Appends `value` as one RFC 3986 percent-encoded path segment.
+    pub fn segment<T: Display + ?Sized>(mut self, value: &T) -> Self {
+        encode_unreserved(&mut self.text, value);
+        self
+    }
+
+    /// Appends a `key=value` query pair, percent-encoding both `key` and `value`.
+    pub fn query<T: Display + ?Sized>(mut self, key: &str, value: &T) -> Self {
+        self.push_query_sep();
+        encode_unreserved(&mut self.text, key);
+        self.text.push('=');
+        encode_unreserved(&mut self.text, value);
+        self
+    }
+
+    /// Appends `key=value` when `value` is `Some`, omitting the parameter when `None`.
+    pub fn query_opt<T: Display>(self, key: &str, value: Option<&T>) -> Self {
+        match value {
+            Some(val) => self.query(key, val),
+            None => self,
+        }
+    }
+
+    /// Appends one `key=item` query pair per element in `values` (OpenAPI `explode: true`),
+    /// omitting the parameter when `values` is empty.
+    pub fn query_many<I>(mut self, key: &str, values: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Display,
+    {
+        for item in values {
+            self = self.query(key, &item);
+        }
+        self
+    }
+
+    /// Appends one `key=item` query pair per element when `values` is `Some` and non-empty.
+    pub fn query_many_opt<I>(self, key: &str, values: Option<I>) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Display,
+    {
+        match values {
+            Some(iter) => self.query_many(key, iter),
+            None => self,
+        }
+    }
+
+    /// Appends a single comma-joined `key=a,b,c` query parameter (OpenAPI `explode: false` and
+    /// `append_to_response`), omitting the parameter when `values` is empty.
+    pub fn query_csv<I>(mut self, key: &str, values: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Display,
+    {
+        let mut iter = values.into_iter();
+        let Some(first) = iter.next() else {
+            return self;
+        };
+        self.push_query_sep();
+        encode_unreserved(&mut self.text, key);
+        self.text.push('=');
+        encode_unreserved(&mut self.text, &first);
+        for item in iter {
+            self.text.push(',');
+            encode_unreserved(&mut self.text, &item);
+        }
+        self
+    }
+
+    /// Appends a comma-joined `key=a,b,c` query parameter when `values` is `Some` and non-empty.
+    pub fn query_csv_opt<I>(self, key: &str, values: Option<I>) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Display,
+    {
+        match values {
+            Some(iter) => self.query_csv(key, iter),
+            None => self,
+        }
+    }
+
+    /// Returns the raw request-target text built so far.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Parses the assembled path and query into an [`http::Uri`], using `/` for empty input.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the assembled text cannot be parsed as an [`http::uri::PathAndQuery`].
+    pub fn build(self) -> Result<Uri, http::Error> {
+        let text = if self.text.is_empty() {
+            "/".to_owned()
+        } else {
+            self.text
+        };
+        Uri::builder().path_and_query(text).build()
+    }
+
+    fn push_query_sep(&mut self) {
+        self.text.push(if self.has_query { '&' } else { '?' });
+        self.has_query = true;
+    }
+}
+
+/// Converts a [`Display`] value into an HTTP [`HeaderValue`].
+///
+/// # Errors
+///
+/// Fails when the formatted string contains bytes disallowed in HTTP header values.
+pub fn header_value<T: Display + ?Sized>(value: &T) -> Result<HeaderValue, http::Error> {
+    let mut buf = String::new();
+    let _ = write!(buf, "{value}");
+    HeaderValue::from_str(&buf).map_err(http::Error::from)
+}
+
+/// Writes `value` into `out` with every byte outside RFC 3986 unreserved characters
+/// (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) percent-encoded in uppercase hex.
+fn encode_unreserved<T: Display + ?Sized>(out: &mut String, value: &T) {
+    let mut raw = String::new();
+    let _ = write!(raw, "{value}");
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn builds_path_and_query_without_accepting_authority_or_scheme() {
+        assert!(UriBuilder::new("example.org:443").build().is_err());
+        assert!(UriBuilder::new("https://example.org/x").build().is_err());
+        assert_eq!(
+            UriBuilder::default().build().unwrap(),
+            Uri::from_static("/")
+        );
+        assert_eq!(
+            UriBuilder::default().query("x", &1).build().unwrap(),
+            Uri::from_static("/?x=1")
+        );
+        assert_eq!(UriBuilder::new("*").build().unwrap(), Uri::from_static("*"));
+    }
+
+    #[test]
+    fn chains_segments_queries_many_and_csv() {
+        let append = BTreeSet::from(["videos", "credits", "a/b"]);
+        let uri = UriBuilder::new("/movie/")
+            .segment("550/foo")
+            .query("q", "café & co")
+            .query_opt("region", None::<&str>.as_ref())
+            .query_many("tag", ["x", "y"])
+            .query_csv("append_to_response", &append)
+            .query_csv("empty", Vec::<&str>::new())
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            uri.to_string(),
+            "/movie/550%2Ffoo?q=caf%C3%A9%20%26%20co&tag=x&tag=y&append_to_response=a%2Fb,credits,videos"
+        );
+    }
+
+    #[test]
+    fn debug_redacts_query_parameters() {
+        let plain = UriBuilder::new("/movie/").segment(&550);
+        assert_eq!(
+            format!("{plain:?}"),
+            r#"UriBuilder { path: "/movie/550", has_query: false }"#
+        );
+
+        let with_secret = UriBuilder::new("/movie/")
+            .segment(&550)
+            .query("api_key", &"secret-token");
+        let debug = format!("{with_secret:?}");
+        assert!(!debug.contains("secret-token"));
+        assert!(!debug.contains("api_key"));
+        assert_eq!(
+            debug,
+            r#"UriBuilder { path: "/movie/550", has_query: true }"#
+        );
+    }
+}

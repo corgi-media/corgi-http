@@ -1,0 +1,54 @@
+//! Declarative `#[derive(Endpoint)]` macro for typed JSON endpoints.
+//!
+//! Generated code expands exclusively to public [`UriBuilder`](crate::UriBuilder), [`http`], and
+//! [`json`](crate::json) items—no hidden `__private` runtime glue exists, so handwritten endpoints
+//! and future code generators share the exact same primitives.
+//!
+//! # Syntax
+//!
+//! ```text
+//! // Zero-boilerplate form (uses `json::StdApi` and `json::JsonError` by default):
+//! #[derive(Endpoint)]
+//! #[endpoint(GET "/health", output = Health)]
+//! pub struct GetHealth;
+//!
+//! // Full SDK form with custom `json::Api`, CSV query sets, headers, and custom byte cap:
+//! #[derive(Endpoint)]
+//! #[endpoint(GET "/movie/{id}", output = Movie, api = crate::TmdbApi, max_response_bytes = 4_194_304)]
+//! pub struct MovieDetails {
+//!     pub id: u64,
+//!     #[endpoint(query)]
+//!     pub language: Option<Language>,
+//!     #[endpoint(query_csv = "append_to_response")]
+//!     pub append: BTreeSet<MovieAppend>,
+//!     #[endpoint(header = "if-none-match")]
+//!     pub if_none_match: Option<String>,
+//! }
+//! ```
+//!
+//! ## Struct attribute `#[endpoint(METHOD "/path", output = Type, ...)]`
+//!
+//! - Positional `METHOD`: `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, or `DELETE`.
+//! - Positional `"/path"`: origin-form path template validated at compile time.
+//! - `output = ResponseType` (required).
+//! - `api = path::to::ApiImpl` (optional; defaults to [`json::StdApi`](crate::json::StdApi)).
+//! - `max_response_bytes = <expr>` (optional; defaults to [`DEFAULT_MAX_RESPONSE_BYTES`](crate::DEFAULT_MAX_RESPONSE_BYTES)).
+//!
+//! ## Field attribute `#[endpoint(...)]`
+//!
+//! Every struct field binds to exactly one role:
+//!
+//! - Implicit `{field_name}` placeholder in `"/path"`, or explicit `#[endpoint(path = "rawName")]`
+//!   when the URI placeholder is a Rust keyword (`{type}`) or camelCase (`{movieId}`).
+//! - `#[endpoint(query)]` or `#[endpoint(query = "key")]`: single `Display` value or `Option<T>`.
+//! - `#[endpoint(query_many)]` or `#[endpoint(query_many = "key")]`: iterable (or `Option<Iter>`)
+//!   encoded as repeated `key=v1&key=v2` pairs.
+//! - `#[endpoint(query_csv)]` or `#[endpoint(query_csv = "key")]`: iterable (or `Option<Iter>`)
+//!   encoded as comma-joined `key=v1,v2` (omitted when empty).
+//! - `#[endpoint(header = "header-name")]` or `#[endpoint(header = "header-name", sensitive)]`:
+//!   single `Display` value or `Option<T>` request header (`authorization`,
+//!   `proxy-authorization`, `cookie`, `set-cookie`, and `x-api-key` are marked sensitive
+//!   automatically).
+//! - `#[endpoint(body)]`: at most one `serde::Serialize` field encoded as `application/json`.
+
+pub use corgi_http_macros::Endpoint;

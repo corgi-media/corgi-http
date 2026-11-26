@@ -1,0 +1,5 @@
+error: expected one of GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE
+ --> tests/ui/unknown-method.rs:4:12
+  |
+4 | #[endpoint(CONNECT "/tunnel", output = ())]
+  |            ^^^^^^^

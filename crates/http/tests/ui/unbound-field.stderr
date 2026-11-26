@@ -1,0 +1,5 @@
+error: unbound field; reference it in `path` or annotate with #[endpoint(query | query_many | query_csv | header = "..." | body)]
+ --> tests/ui/unbound-field.rs:6:5
+  |
+6 |     orphan: u64,
+  |     ^^^^^^

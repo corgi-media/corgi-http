@@ -1,0 +1,310 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers fail fast by panicking"
+)]
+//! Offline contract tests verifying zero-boilerplate `#[derive(Endpoint)]`, custom `json::Api`,
+//! handwritten/codegen `UriBuilder` + `json::request` parity, and `max_response_bytes`.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use corgi_http::bytes::Bytes;
+use corgi_http::http::{Method, StatusCode};
+use corgi_http::json::{self, JsonError, StdApi};
+use corgi_http::macros::Endpoint;
+use corgi_http::{
+    Body, BodyTooLarge, CallError, Endpoint as EndpointTrait, Error, ErrorKind, Request, Response,
+    Transport, UriBuilder,
+};
+use serde::{Deserialize, Serialize};
+
+// 1. Minimal 3-line derived endpoint using default `json::StdApi`.
+#[derive(Endpoint)]
+#[endpoint(GET "/configuration", output = ())]
+struct GetConfig;
+
+// 2. Minimal handwritten / codegen-emitted endpoint using `UriBuilder` + `json::request`.
+struct HandwrittenMovie<'a> {
+    id: u64,
+    language: Option<&'a str>,
+}
+
+impl EndpointTrait for HandwrittenMovie<'_> {
+    type Output = Item;
+    type Error = JsonError;
+
+    fn request(&self) -> Result<Request, Self::Error> {
+        let uri = UriBuilder::new("/movie/")
+            .segment(&self.id)
+            .query_opt("language", self.language.as_ref());
+        json::request::<StdApi>(Method::GET, uri, None)
+    }
+
+    fn parse(&self, response: Response<Bytes>) -> Result<Self::Output, Self::Error> {
+        json::parse_response::<StdApi, Item>(response)
+    }
+}
+
+// 3. Full SDK endpoint with custom `json::Api`, keyword/camelCase path renames, CSV & repeated
+//    queries, header, JSON body, and byte limit override.
+struct CustomSdkApi;
+
+#[derive(Debug)]
+enum SdkError {
+    Status(StatusCode, Bytes),
+    Json(json::Error),
+    Http(corgi_http::http::Error),
+}
+
+impl fmt::Display for SdkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Status(code, _) => write!(f, "SDK status {code}"),
+            Self::Json(_) => f.write_str("SDK JSON failure"),
+            Self::Http(_) => f.write_str("SDK HTTP failure"),
+        }
+    }
+}
+
+impl core::error::Error for SdkError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Status(_, _) => None,
+            Self::Json(err) => Some(err),
+            Self::Http(err) => Some(err),
+        }
+    }
+}
+
+impl json::Api for CustomSdkApi {
+    type Error = SdkError;
+
+    fn status_error(response: Response<Bytes>) -> Self::Error {
+        SdkError::Status(response.status(), response.into_body())
+    }
+
+    fn json_error(error: json::Error) -> Self::Error {
+        SdkError::Json(error)
+    }
+
+    fn http_error(error: corgi_http::http::Error) -> Self::Error {
+        SdkError::Http(error)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct Item {
+    id: u64,
+    title: String,
+}
+
+#[derive(Debug, Serialize)]
+struct CreatePayload<'a> {
+    title: &'a str,
+}
+
+#[derive(Endpoint)]
+#[endpoint(
+    POST "/catalog/{type}/{movieId}",
+    output = Item,
+    api = CustomSdkApi,
+    max_response_bytes = 32,
+)]
+struct CreateCatalogItem<'a> {
+    #[endpoint(path = "type")]
+    kind: &'a str,
+    #[endpoint(path = "movieId")]
+    movie_id: u64,
+    #[endpoint(query)]
+    language: Option<&'a str>,
+    #[endpoint(query = "include_adult")]
+    adult: bool,
+    #[endpoint(query_many = "tag")]
+    tags: Vec<&'a str>,
+    #[endpoint(query_csv = "append_to_response")]
+    append: BTreeSet<&'a str>,
+    #[endpoint(header = "If-None-Match")]
+    etag: Option<&'a str>,
+    #[endpoint(header = "Authorization")]
+    auth: Option<&'a str>,
+    #[endpoint(header = "X-Session-Token", sensitive)]
+    session_token: Option<&'a str>,
+    #[endpoint(body)]
+    body: CreatePayload<'a>,
+}
+
+#[derive(Endpoint)]
+#[endpoint(GET "/account", output = ())]
+struct GetAccount<'a> {
+    #[endpoint(header = "X-Api-Key")]
+    api_key: &'a str,
+}
+
+struct StubTransport {
+    status: StatusCode,
+    payload: &'static [u8],
+}
+
+impl Transport for StubTransport {
+    async fn send(&self, _request: Request) -> Result<Response, Error> {
+        Ok(http::Response::builder()
+            .status(self.status)
+            .body(Body::from(self.payload))
+            .unwrap())
+    }
+}
+
+#[test]
+fn handwritten_and_derived_endpoints_share_identical_wire_requests() {
+    let hw = HandwrittenMovie {
+        id: 550,
+        language: Some("zh-CN"),
+    };
+    let hw_req = hw.request().unwrap();
+    assert_eq!(hw_req.method(), Method::GET);
+    assert_eq!(hw_req.uri(), "/movie/550?language=zh-CN");
+    assert_eq!(hw_req.headers()["accept"], "application/json");
+
+    let ep = CreateCatalogItem {
+        kind: "sci/fi",
+        movie_id: 550,
+        language: Some("en-US"),
+        adult: false,
+        tags: vec!["4k", "hdr"],
+        append: BTreeSet::from(["videos", "credits"]),
+        etag: Some("\"v1\""),
+        auth: Some("Bearer top-secret"),
+        session_token: Some("session-secret"),
+        body: CreatePayload {
+            title: "Fight Club",
+        },
+    };
+
+    let req = ep.request().unwrap();
+    assert_eq!(req.method(), Method::POST);
+    assert_eq!(
+        req.uri().to_string(),
+        "/catalog/sci%2Ffi/550?language=en-US&include_adult=false&tag=4k&tag=hdr&append_to_response=credits,videos"
+    );
+    assert_eq!(req.headers()["if-none-match"], "\"v1\"");
+    assert!(!req.headers()["if-none-match"].is_sensitive());
+    assert_eq!(req.headers()["authorization"], "Bearer top-secret");
+    assert!(req.headers()["authorization"].is_sensitive());
+    assert_eq!(req.headers()["x-session-token"], "session-secret");
+    assert!(req.headers()["x-session-token"].is_sensitive());
+    let req_debug = format!("{req:?}");
+    assert!(!req_debug.contains("Bearer top-secret"));
+    assert!(!req_debug.contains("session-secret"));
+    assert_eq!(req.headers()["accept"], "application/json");
+    assert_eq!(req.headers()["content-type"], "application/json");
+    assert_eq!(
+        req.body().as_bytes().unwrap().as_ref(),
+        br#"{"title":"Fight Club"}"#
+    );
+
+    let account_req = GetAccount {
+        api_key: "key-secret",
+    }
+    .request()
+    .unwrap();
+    assert!(account_req.headers()["x-api-key"].is_sensitive());
+    assert!(!format!("{account_req:?}").contains("key-secret"));
+}
+
+#[test]
+fn omits_empty_optional_and_collection_parameters() {
+    let ep = CreateCatalogItem {
+        kind: "movie",
+        movie_id: 1,
+        language: None,
+        adult: true,
+        tags: Vec::new(),
+        append: BTreeSet::new(),
+        etag: None,
+        auth: None,
+        session_token: None,
+        body: CreatePayload { title: "Solo" },
+    };
+    let req = ep.request().unwrap();
+    assert_eq!(req.uri(), "/catalog/movie/1?include_adult=true");
+    assert!(req.headers().get("if-none-match").is_none());
+    assert!(req.headers().get("authorization").is_none());
+    assert!(req.headers().get("x-session-token").is_none());
+}
+
+#[tokio::test]
+async fn executes_default_std_api_custom_sdk_api_and_enforces_byte_limit() {
+    const PRIVATE_BODY: &str = "private upstream response";
+
+    let ok_empty = StubTransport {
+        status: StatusCode::NO_CONTENT,
+        payload: b"",
+    };
+    ok_empty.execute(&GetConfig).await.unwrap();
+
+    let unauthorized = StubTransport {
+        status: StatusCode::UNAUTHORIZED,
+        payload: PRIVATE_BODY.as_bytes(),
+    };
+    let error = unauthorized.execute(&GetConfig).await.unwrap_err();
+    let debug = format!("{error:?}");
+    assert!(!debug.contains(PRIVATE_BODY));
+    assert!(debug.contains(&format!("body_len: {}", PRIVATE_BODY.len())));
+    match error {
+        CallError::Endpoint(JsonError::Status { status, body }) => {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(&body[..], PRIVATE_BODY.as_bytes());
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let ep = CreateCatalogItem {
+        kind: "movie",
+        movie_id: 550,
+        language: None,
+        adult: false,
+        tags: Vec::new(),
+        append: BTreeSet::new(),
+        etag: None,
+        auth: None,
+        session_token: None,
+        body: CreatePayload { title: "X" },
+    };
+
+    let ok_item = StubTransport {
+        status: StatusCode::OK,
+        payload: br#"{"id":550,"title":"X"}"#,
+    };
+    assert_eq!(
+        ok_item.execute(&ep).await.unwrap(),
+        Item {
+            id: 550,
+            title: "X".into()
+        }
+    );
+
+    let custom_404 = StubTransport {
+        status: StatusCode::NOT_FOUND,
+        payload: br#"{"status_code":34}"#,
+    };
+    match custom_404.execute(&ep).await.unwrap_err() {
+        CallError::Endpoint(SdkError::Status(code, body)) => {
+            assert_eq!(code, StatusCode::NOT_FOUND);
+            assert_eq!(&body[..], br#"{"status_code":34}"#);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let oversized = StubTransport {
+        status: StatusCode::OK,
+        payload: br#"{"id":550,"title":"this payload exceeds 32 bytes"}"#,
+    };
+    match oversized.execute(&ep).await.unwrap_err() {
+        CallError::Http(err) => {
+            assert_eq!(err.kind(), ErrorKind::BodyTooLarge);
+            assert_eq!(err.downcast_ref::<BodyTooLarge>().unwrap().limit(), 32);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}

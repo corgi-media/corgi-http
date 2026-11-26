@@ -1,0 +1,5 @@
+error: field `id` matches path placeholder `{id}` and cannot also have another role
+ --> tests/ui/conflicting-roles.rs:7:5
+  |
+7 |     id: u64,
+  |     ^^
