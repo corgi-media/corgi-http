@@ -39,6 +39,7 @@ tower-service = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+tower = { workspace = true, features = ["timeout", "util"] }
 trybuild.workspace = true
 
 [lints]

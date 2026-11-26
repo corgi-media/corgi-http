@@ -453,6 +453,62 @@ async fn reqwest_body_stream_errors_classify_timeout_and_hide_urls() {
     assert_eq!(stall_err.kind(), ErrorKind::Timeout);
     assert_eq!(stall_err.to_string(), "body stream timed out");
     assert!(!format!("{stall_err:?}").contains(key));
+
+    let read_stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let read_stall_addr = read_stall_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = read_stall_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n",
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = socket.write_all(b"{\"path\":").await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        }
+    });
+
+    for raw_client in [
+        reqwest::Client::builder()
+            .no_proxy()
+            .read_timeout(Duration::from_millis(40))
+            .build()
+            .unwrap(),
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .read_timeout(Duration::from_millis(40))
+            .build()
+            .unwrap(),
+    ] {
+        let client = Client::new(raw_client.clone());
+        let req = Request::get(format!(
+            "http://{read_stall_addr}/movies/550?lang=en&api_key={key}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+        let err = client.send(req).await.unwrap().bytes().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert_eq!(err.to_string(), "body stream timed out");
+        assert!(!format!("{err:?}").contains(key));
+
+        // Direct `http::Response<reqwest::Body>::map(Body::new)` also classifies read timeouts.
+        let raw_resp = raw_client
+            .get(format!("http://{read_stall_addr}/raw?api_key={key}"))
+            .send()
+            .await
+            .unwrap();
+        let http_resp: http::Response<reqwest::Body> = raw_resp.into();
+        let direct_err = http_resp.map(Body::new).bytes().await.unwrap_err();
+        assert_eq!(direct_err.kind(), ErrorKind::Timeout);
+        assert_eq!(direct_err.to_string(), "body stream timed out");
+        assert!(!format!("{direct_err:?}").contains(key));
+    }
 }
 
 #[tokio::test]
@@ -507,4 +563,91 @@ async fn tower_service_and_transport_round_trip_with_readiness() {
     let resp = service.call(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     assert_eq!(resp.text().await.unwrap(), "tower-ok");
+}
+
+#[tokio::test]
+async fn tower_timeout_and_boxed_body_errors_work_with_service_transport() {
+    use core::time::Duration;
+    use tower::timeout::Timeout;
+
+    // 1. `tower::timeout::Timeout` (`Error = tower::BoxError`) passes directly to `ServiceTransport`
+    //    and classifies request timeouts as `ErrorKind::Timeout`.
+    let slow_svc = tower::service_fn(|_req: Request| async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        Ok::<_, Infallible>(
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    });
+    let timed_client = Client::new(ServiceTransport::new(Timeout::new(
+        slow_svc,
+        Duration::from_millis(30),
+    )));
+    let req = Request::get("http://example.invalid/slow")
+        .body(Body::empty())
+        .unwrap();
+    let timeout_err = timed_client.send(req).await.unwrap_err();
+    assert_eq!(timeout_err.kind(), ErrorKind::Timeout);
+    assert_eq!(timeout_err.to_string(), "tower service timed out");
+    assert!(
+        timeout_err
+            .downcast_ref::<tower::timeout::error::Elapsed>()
+            .is_some()
+    );
+
+    // 2. Inner `corgi_http::Error` boxed into `tower::BoxError` by `Timeout` unboxes back intact.
+    struct AuthFailTransport;
+    impl Transport for AuthFailTransport {
+        async fn send(&self, _request: Request) -> Result<Response, Error> {
+            Err(Error::new(ErrorKind::Auth, "missing credentials"))
+        }
+    }
+    let wrapped_auth = Client::new(ServiceTransport::new(Timeout::new(
+        TransportService::new(AuthFailTransport),
+        Duration::from_secs(1),
+    )));
+    let auth_req = Request::get("http://example.invalid/protected")
+        .body(Body::empty())
+        .unwrap();
+    let auth_err = wrapped_auth.send(auth_req).await.unwrap_err();
+    assert_eq!(auth_err.kind(), ErrorKind::Auth);
+    assert_eq!(auth_err.to_string(), "missing credentials");
+
+    // 3. Response body with `Error = tower::BoxError` timing out after headers classifies as `Timeout`.
+    struct StalledBoxedBody;
+    impl http_body::Body for StalledBoxedBody {
+        type Data = Bytes;
+        type Error = tower::BoxError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            Poll::Ready(Some(Err(Box::new(tower::timeout::error::Elapsed::new()))))
+        }
+    }
+
+    let body_timeout_svc = tower::service_fn(|_req: Request| async {
+        Ok::<_, tower::BoxError>(
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(StalledBoxedBody)
+                .unwrap(),
+        )
+    });
+    let body_client = Client::new(ServiceTransport::new(body_timeout_svc));
+    let body_req = Request::get("http://example.invalid/stream")
+        .body(Body::empty())
+        .unwrap();
+    let body_err = body_client
+        .send(body_req)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap_err();
+    assert_eq!(body_err.kind(), ErrorKind::Timeout);
+    assert_eq!(body_err.to_string(), "body stream timed out");
 }

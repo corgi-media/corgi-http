@@ -1,7 +1,7 @@
 use core::fmt;
 
 /// Boxed thread-safe dynamic error stored as an [`Error`] cause.
-pub(crate) type BoxError = Box<dyn core::error::Error + Send + Sync + 'static>;
+pub type BoxError = Box<dyn core::error::Error + Send + Sync + 'static>;
 
 /// High-level failure category of an HTTP [`Error`].
 ///
@@ -53,12 +53,12 @@ impl Error {
     #[must_use]
     pub fn wrap<E>(kind: ErrorKind, message: &'static str, source: E) -> Self
     where
-        E: core::error::Error + Send + Sync + 'static,
+        E: Into<BoxError>,
     {
         Self {
             kind,
             message,
-            source: Some(Box::new(source)),
+            source: Some(source.into()),
         }
     }
 
@@ -72,16 +72,50 @@ impl Error {
         )
     }
 
+    /// Converts a boxed dynamic error into [`Error`], preserving an existing [`Error`] unchanged,
+    /// delegating `reqwest` errors to URL-stripping classification, and mapping timeout causes to
+    /// [`ErrorKind::Timeout`].
+    pub(crate) fn from_boxed(
+        source: BoxError,
+        default_kind: ErrorKind,
+        default_message: &'static str,
+        timeout_message: &'static str,
+    ) -> Self {
+        let source = match source.downcast::<Self>() {
+            Ok(existing) => return *existing,
+            Err(source) => source,
+        };
+        #[cfg(feature = "reqwest")]
+        let source = match source.downcast::<::reqwest::Error>() {
+            Ok(reqwest_err) => {
+                return crate::reqwest::classify_boxed_reqwest_error(
+                    default_kind,
+                    default_message,
+                    timeout_message,
+                    *reqwest_err,
+                );
+            }
+            Err(source) => source,
+        };
+        if is_timeout_error(source.as_ref()) {
+            Self::wrap(ErrorKind::Timeout, timeout_message, source)
+        } else {
+            Self::wrap(default_kind, default_message, source)
+        }
+    }
+
     /// Converts an arbitrary body error into [`Error`], preserving an existing [`Error`] unchanged
-    /// instead of double-wrapping it.
+    /// and classifying timeout causes as [`ErrorKind::Timeout`].
     pub(crate) fn from_body_error<E>(error: E) -> Self
     where
-        E: core::error::Error + Send + Sync + 'static,
+        E: Into<BoxError>,
     {
-        match crate::body::try_downcast::<Self, E>(error) {
-            Ok(existing) => existing,
-            Err(other) => Self::wrap(ErrorKind::Body, "body stream failed", other),
-        }
+        Self::from_boxed(
+            error.into(),
+            ErrorKind::Body,
+            "body stream failed",
+            "body stream timed out",
+        )
     }
 
     /// Returns the high-level category of this error.
@@ -196,4 +230,103 @@ where
             Self::Http(error) => Some(error),
         }
     }
+}
+
+pub(crate) fn is_timeout_error(err: &(dyn core::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(cause) = current {
+        if let Some(corgi_err) = cause.downcast_ref::<Error>() {
+            if corgi_err.kind() == ErrorKind::Timeout {
+                return true;
+            }
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return true;
+            }
+        }
+        #[cfg(feature = "reqwest")]
+        if let Some(reqwest_err) = cause.downcast_ref::<::reqwest::Error>() {
+            if reqwest_err.is_timeout() {
+                return true;
+            }
+        }
+        #[cfg(feature = "hyper")]
+        if let Some(hyper_err) = cause.downcast_ref::<::hyper::Error>() {
+            if hyper_err.is_timeout() {
+                return true;
+            }
+        }
+        if cause.source().is_none() && is_leaf_timeout_sentinel(cause) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+    truncated: bool,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+            truncated: false,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        if self.truncated {
+            return None;
+        }
+        core::str::from_utf8(&self.buf[..self.len]).ok()
+    }
+}
+
+impl<const N: usize> fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let Some(end) = self.len.checked_add(bytes.len()).filter(|&end| end <= N) else {
+            self.truncated = true;
+            return Err(fmt::Error);
+        };
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn is_leaf_timeout_sentinel(cause: &(dyn core::error::Error + 'static)) -> bool {
+    use core::fmt::Write as _;
+
+    let mut dbg = StackBuf::<32>::new();
+    if write!(dbg, "{cause:?}").is_err() {
+        return false;
+    }
+    let Some(dbg_str) = dbg.as_str() else {
+        return false;
+    };
+    if !matches!(dbg_str, "Elapsed(())" | "TimeoutError(())" | "TimedOut") {
+        return false;
+    }
+
+    let mut disp = StackBuf::<64>::new();
+    if write!(disp, "{cause}").is_err() {
+        return false;
+    }
+    matches!(
+        (dbg_str, disp.as_str()),
+        (
+            "Elapsed(())",
+            Some("request timed out" | "deadline has elapsed")
+        ) | (
+            "TimeoutError(())",
+            Some("data was not received within the designated timeout")
+        ) | ("TimedOut", Some("operation timed out" | "timed out"))
+    )
 }

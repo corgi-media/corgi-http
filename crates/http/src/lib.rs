@@ -48,7 +48,7 @@ pub use base_url::{BaseUrl, InvalidBaseUrl, InvalidRequestUri};
 pub use body::{Body, BodyDataStream};
 pub use client::Client;
 pub use endpoint::{DEFAULT_MAX_RESPONSE_BYTES, Endpoint};
-pub use error::{BodyTooLarge, CallError, Error, ErrorKind};
+pub use error::{BodyTooLarge, BoxError, CallError, Error, ErrorKind};
 pub use middleware::{Middleware, Stack};
 pub use response::ResponseExt;
 pub use transport::Transport;

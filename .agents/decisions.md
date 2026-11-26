@@ -52,3 +52,8 @@ Rejected: Snapshotting rustc trait errors that break CI on toolchain upgrades.
 Decision: Omit raw payloads in `JsonError::Status` `Debug`, strip URLs from `reqwest` transport and body-stream errors (dropping nested causes that still retain a URL), redact query strings in `UriBuilder` `Debug`, reject `userinfo` in `BaseUrl::new` (`InvalidBaseUrl::HasUserInfo`), and mark credential headers sensitive in `#[derive(Endpoint)]`.
 Reason: Upstream APIs frequently pass keys in query parameters, headers, or echoed error payloads; redacting them prevents accidental secret exposure in logs and panic traces.
 Rejected: Relying solely on `reqwest::Error::without_url()` (which leaves nested `source` errors and streaming `Body` errors unredacted) or permitting `user:pass@host` in `BaseUrl`.
+
+## 2026-11-26 BoxError conversion bounds and unified timeout classification
+Decision: Expose `BoxError`, widen `Error::wrap`, `Body::new`, `Body::from_stream`, and `ServiceTransport` error bounds to `Into<BoxError>`, and classify timeout causes across transport, service, and body-stream paths as `ErrorKind::Timeout`.
+Reason: `Box<dyn core::error::Error + Send + Sync>` does not implement `core::error::Error`, so `Into<BoxError>` is required to compose `tower::timeout::Timeout` and boxed body middlewares without double-boxing, while preserving `ErrorKind::Timeout` after response headers arrive.
+Rejected: Restricting `ServiceTransport` and `Body` to concrete `core::error::Error` types or collapsing post-header read timeouts and Tower timeouts into `ErrorKind::Body` / `ErrorKind::Transport`.

@@ -14,7 +14,7 @@ use pin_project_lite::pin_project;
 use sync_wrapper::SyncWrapper;
 
 use crate::endpoint::DEFAULT_MAX_RESPONSE_BYTES;
-use crate::error::{Error, ErrorKind};
+use crate::error::{BoxError, Error, ErrorKind};
 
 type ErasedBody = http_body_util::combinators::BoxBody<Bytes, Error>;
 
@@ -66,7 +66,7 @@ impl Body {
     pub fn new<B>(body: B) -> Self
     where
         B: HttpBody<Data = Bytes> + Send + 'static,
-        B::Error: core::error::Error + Send + Sync + 'static,
+        B::Error: Into<BoxError>,
     {
         let body = match try_downcast::<Self, B>(body) {
             Ok(existing) => return existing,
@@ -89,7 +89,7 @@ impl Body {
     where
         S: Stream<Item = Result<D, E>> + Send + 'static,
         D: Into<Bytes>,
-        E: core::error::Error + Send + Sync + 'static,
+        E: Into<BoxError>,
     {
         let body = StreamBody {
             stream: SyncWrapper::new(stream),
@@ -357,7 +357,7 @@ impl<S, D, E> HttpBody for StreamBody<S>
 where
     S: Stream<Item = Result<D, E>>,
     D: Into<Bytes>,
-    E: core::error::Error + Send + Sync + 'static,
+    E: Into<BoxError>,
 {
     type Data = Bytes;
     type Error = Error;
@@ -393,6 +393,24 @@ mod tests {
         assert_eq!(body.as_bytes(), Some(&Bytes::from_static(b"hello")));
         let cloned = body.try_clone().unwrap();
         assert_eq!(cloned.as_bytes(), Some(&Bytes::from_static(b"hello")));
+    }
+
+    #[tokio::test]
+    async fn accepts_boxed_errors_and_classifies_io_timeouts() {
+        struct TimedOutStream;
+        impl Stream for TimedOutStream {
+            type Item = Result<&'static [u8], BoxError>;
+
+            fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Ready(Some(Err(Box::new(std::io::Error::from(
+                    std::io::ErrorKind::TimedOut,
+                )))))
+            }
+        }
+
+        let err = Body::from_stream(TimedOutStream).bytes().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Timeout);
+        assert_eq!(err.to_string(), "body stream timed out");
     }
 
     #[tokio::test]

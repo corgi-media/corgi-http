@@ -19,7 +19,7 @@ use http_body::Body as HttpBody;
 use tower_service::Service;
 
 use crate::body::Body;
-use crate::error::{Error, ErrorKind};
+use crate::error::{BoxError, Error, ErrorKind};
 use crate::transport::Transport;
 use crate::{Request, Response};
 
@@ -41,18 +41,28 @@ impl<S, B> Transport for ServiceTransport<S>
 where
     S: Service<Request, Response = http::Response<B>> + Clone + Send + Sync,
     S::Future: Send,
-    S::Error: core::error::Error + Send + Sync + 'static,
+    S::Error: Into<BoxError>,
     B: HttpBody<Data = Bytes> + Send + 'static,
-    B::Error: core::error::Error + Send + Sync + 'static,
+    B::Error: Into<BoxError>,
 {
     fn send(&self, request: Request) -> impl Future<Output = Result<Response, Error>> + Send {
         let mut service = self.service.clone();
         async move {
-            poll_fn(|cx| service.poll_ready(cx))
-                .await
-                .map_err(|err| Error::wrap(ErrorKind::Transport, "tower service not ready", err))?;
+            poll_fn(|cx| service.poll_ready(cx)).await.map_err(|err| {
+                Error::from_boxed(
+                    err.into(),
+                    ErrorKind::Transport,
+                    "tower service not ready",
+                    "tower service timed out",
+                )
+            })?;
             let response = service.call(request).await.map_err(|err| {
-                Error::wrap(ErrorKind::Transport, "tower service call failed", err)
+                Error::from_boxed(
+                    err.into(),
+                    ErrorKind::Transport,
+                    "tower service call failed",
+                    "tower service timed out",
+                )
             })?;
             Ok(response.map(Body::new))
         }

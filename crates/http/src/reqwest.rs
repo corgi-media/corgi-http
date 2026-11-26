@@ -11,10 +11,8 @@ pub use ::reqwest::Client;
 
 use core::error::Error as _;
 
-use http_body_util::BodyExt;
-
 use crate::body::{Body, Kind};
-use crate::error::{Error, ErrorKind};
+use crate::error::{Error, ErrorKind, is_timeout_error};
 use crate::transport::Transport;
 use crate::{Request, Response};
 
@@ -35,21 +33,31 @@ impl Transport for ::reqwest::Client {
             .map_err(|err| classify_reqwest_error("reqwest transport failed", err))?;
 
         let http_response: http::Response<::reqwest::Body> = response.into();
-        Ok(http_response.map(|body| {
-            Body::new(body.map_err(|err| {
-                let (kind, message) = if err.is_timeout() {
-                    (ErrorKind::Timeout, "body stream timed out")
-                } else {
-                    (ErrorKind::Body, "body stream failed")
-                };
-                wrap_reqwest_error(kind, message, err)
-            }))
-        }))
+        Ok(http_response.map(Body::new))
     }
 }
 
+pub(crate) fn classify_boxed_reqwest_error(
+    default_kind: ErrorKind,
+    default_message: &'static str,
+    timeout_message: &'static str,
+    err: ::reqwest::Error,
+) -> Error {
+    if is_reqwest_timeout(&err) {
+        wrap_reqwest_error(ErrorKind::Timeout, timeout_message, err)
+    } else if default_kind == ErrorKind::Body {
+        wrap_reqwest_error(ErrorKind::Body, default_message, err)
+    } else {
+        classify_reqwest_error(default_message, err)
+    }
+}
+
+fn is_reqwest_timeout(err: &::reqwest::Error) -> bool {
+    err.is_timeout() || is_timeout_error(err)
+}
+
 fn classify_reqwest_error(message: &'static str, err: ::reqwest::Error) -> Error {
-    let kind = if err.is_timeout() {
+    let kind = if is_reqwest_timeout(&err) {
         ErrorKind::Timeout
     } else if err.is_connect() {
         ErrorKind::Transport
