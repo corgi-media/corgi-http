@@ -9,6 +9,11 @@ use crate::error::ErrorKind;
 
 /// Ergonomic body-collection helpers on [`Response<Body>`] for imperative callers.
 ///
+/// Because [`Transport::send`](crate::Transport::send) returns `Ok(Response)` for every HTTP status
+/// code (including 4xx and 5xx), these helpers read and decode the body unconditionally without
+/// checking [`Response::status`]. Inspect `response.status().is_success()` before decoding (or use
+/// [`Endpoint`](crate::Endpoint) / `json::parse_response`) when non-2xx statuses should fail.
+///
 /// All buffered helpers enforce [`DEFAULT_MAX_RESPONSE_BYTES`](crate::DEFAULT_MAX_RESPONSE_BYTES)
 /// by default; use [`Body::collect_limited`] via `response.into_body()` when a larger or smaller
 /// cap is needed.
@@ -26,12 +31,20 @@ pub trait ResponseExt {
     fn text(self) -> impl Future<Output = Result<String, Error>> + Send;
 
     /// Consumes the response, returning its header [`Parts`] and JSON-decoded payload.
+    ///
+    /// Decodes the response body only and does not check [`Response::status`]; check
+    /// `response.status().is_success()` first (or use [`json::parse_response`](crate::json::parse_response))
+    /// when non-2xx responses must be rejected.
     #[cfg(feature = "json")]
     fn into_json<T: serde::de::DeserializeOwned>(
         self,
     ) -> impl Future<Output = Result<(Parts, T), Error>> + Send;
 
     /// Consumes the response and JSON-decodes the body as `T`.
+    ///
+    /// Decodes the response body only and does not check [`Response::status`]; check
+    /// `response.status().is_success()` first (or use [`json::parse_response`](crate::json::parse_response))
+    /// when non-2xx responses must be rejected.
     #[cfg(feature = "json")]
     fn json<T: serde::de::DeserializeOwned>(self) -> impl Future<Output = Result<T, Error>> + Send;
 }

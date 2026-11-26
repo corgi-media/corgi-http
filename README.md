@@ -12,7 +12,7 @@ From the repository root, run the [reqwest example](crates/http/examples/reqwest
 cargo run -p corgi-http --example reqwest --features macros,reqwest
 ```
 
-See also the [hyper example](crates/http/examples/hyper.rs). To open the API docs locally, run `cargo doc -p corgi-http --all-features --no-deps --open`.
+See also the [hyper example](crates/http/examples/hyper.rs) and the [handwritten request example](crates/http/examples/request.rs). To open the API docs locally, run `cargo doc -p corgi-http --all-features --no-deps --open`.
 
 ## Features
 

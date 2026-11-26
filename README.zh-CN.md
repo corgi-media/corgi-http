@@ -12,7 +12,7 @@
 cargo run -p corgi-http --example reqwest --features macros,reqwest
 ```
 
-另见 [hyper 示例](crates/http/examples/hyper.rs)。运行 `cargo doc -p corgi-http --all-features --no-deps --open` 可在本地打开 API 文档。
+另见 [hyper 示例](crates/http/examples/hyper.rs)和[手写请求示例](crates/http/examples/request.rs)。运行 `cargo doc -p corgi-http --all-features --no-deps --open` 可在本地打开 API 文档。
 
 ## 特性
 

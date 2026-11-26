@@ -99,6 +99,26 @@ impl Body {
         }
     }
 
+    /// Serializes `value` into an in-memory JSON [`Body`].
+    ///
+    /// Pair with [`http::Request::builder`] (setting `content-type: application/json`) when
+    /// building requests imperatively without [`Endpoint`](crate::Endpoint).
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`ErrorKind::InvalidRequest`] (wrapping [`json::CodecError`](crate::json::CodecError))
+    /// if JSON serialization fails.
+    #[cfg(feature = "json")]
+    pub fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<Self, Error> {
+        serde_json::to_vec(value).map(Self::from).map_err(|err| {
+            Error::wrap(
+                ErrorKind::InvalidRequest,
+                "failed to serialize JSON request body",
+                crate::json::CodecError::from(err),
+            )
+        })
+    }
+
     /// Returns a view of the buffered bytes if this body is already in memory, or `None` if it is
     /// a live stream.
     #[must_use]

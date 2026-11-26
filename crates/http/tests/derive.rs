@@ -41,7 +41,7 @@ impl EndpointTrait for HandwrittenMovie<'_> {
     fn request(&self) -> Result<Request, Self::Error> {
         let uri = UriBuilder::new("/movie/")
             .segment(&self.id)
-            .query_opt("language", self.language.as_ref());
+            .query_opt("language", self.language);
         json::request::<StdApi>(Method::GET, uri, None)
     }
 
@@ -364,4 +364,40 @@ async fn executes_default_std_api_custom_sdk_api_and_enforces_byte_limit() {
         CallError::Endpoint(SdkError::Json(raw)) => assert!(raw.is_data()),
         other => panic!("unexpected error: {other:?}"),
     }
+
+    // Handwritten `Request` + `Body::json` encodes in-memory JSON and redacts serialization errors.
+    let encoded_req = Request::post(
+        UriBuilder::new("/items/")
+            .segment(&42u32)
+            .query_opt("lang", Some("zh-CN")),
+    )
+    .body(Body::json(&CreatePayload { title: "Arrival" }).unwrap())
+    .unwrap();
+    assert_eq!(encoded_req.uri(), "/items/42?lang=zh-CN");
+    assert_eq!(
+        encoded_req.body().as_bytes().unwrap().as_ref(),
+        br#"{"title":"Arrival"}"#
+    );
+
+    struct SecretFailSerialize;
+    impl Serialize for SecretFailSerialize {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom(JSON_SECRET))
+        }
+    }
+
+    let ser_err = Body::json(&SecretFailSerialize).unwrap_err();
+    assert_eq!(ser_err.kind(), ErrorKind::InvalidRequest);
+    assert!(!format!("{ser_err:?}").contains(JSON_SECRET));
+    assert!(!ser_err.to_string().contains(JSON_SECRET));
+    let mut current = core::error::Error::source(&ser_err);
+    while let Some(cause) = current {
+        assert!(!format!("{cause:?}").contains(JSON_SECRET));
+        assert!(!cause.to_string().contains(JSON_SECRET));
+        current = cause.source();
+    }
+    assert_eq!(
+        ser_err.downcast_ref::<CodecError>().unwrap().category(),
+        Category::Data
+    );
 }

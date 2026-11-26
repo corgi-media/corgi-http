@@ -53,6 +53,10 @@ required-features = ["macros", "reqwest"]
 name = "hyper"
 required-features = ["macros", "hyper"]
 
+[[example]]
+name = "request"
+required-features = ["json", "reqwest"]
+
 [[test]]
 name = "derive"
 required-features = ["macros"]

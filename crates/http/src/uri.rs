@@ -68,9 +68,13 @@ impl UriBuilder {
     }
 
     /// Appends `key=value` when `value` is `Some`, omitting the parameter when `None`.
-    pub fn query_opt<T: Display>(self, key: &str, value: Option<&T>) -> Self {
+    ///
+    /// `T` is the element type inside `Option<T>` (including borrowed forms such as `&str` or
+    /// `&String`); prefer type inference (`query_opt("k", opt.as_ref())`) or write `&T` explicitly
+    /// (`query_opt::<&String>("k", opt.as_ref())`) when turbofish annotations are needed.
+    pub fn query_opt<T: Display>(self, key: &str, value: Option<T>) -> Self {
         match value {
-            Some(val) => self.query(key, val),
+            Some(val) => self.query(key, &val),
             None => self,
         }
     }
@@ -160,6 +164,14 @@ impl UriBuilder {
     }
 }
 
+impl TryFrom<UriBuilder> for Uri {
+    type Error = http::Error;
+
+    fn try_from(builder: UriBuilder) -> Result<Self, Self::Error> {
+        builder.build()
+    }
+}
+
 /// Converts a [`Display`] value into an HTTP [`HeaderValue`].
 ///
 /// # Errors
@@ -212,7 +224,9 @@ mod tests {
         let uri = UriBuilder::new("/movie/")
             .segment("550/foo")
             .query("q", "café & co")
-            .query_opt("region", None::<&str>.as_ref())
+            .query_opt("region", None::<&str>)
+            .query_opt("lang", Some("zh-CN"))
+            .query_opt("page", Some(2u32))
             .query_many("tag", ["x", "y"])
             .query_csv("append_to_response", &append)
             .query_csv("empty", Vec::<&str>::new())
@@ -221,7 +235,22 @@ mod tests {
 
         assert_eq!(
             uri.to_string(),
-            "/movie/550%2Ffoo?q=caf%C3%A9%20%26%20co&tag=x&tag=y&append_to_response=a%2Fb,credits,videos"
+            "/movie/550%2Ffoo?q=caf%C3%A9%20%26%20co&lang=zh-CN&page=2&tag=x&tag=y&append_to_response=a%2Fb,credits,videos"
+        );
+
+        let req = http::Request::get(
+            UriBuilder::new("/movie/")
+                .segment(&550)
+                .query_opt("lang", Some("en-US")),
+        )
+        .body(())
+        .unwrap();
+        assert_eq!(req.uri(), "/movie/550?lang=en-US");
+
+        assert!(
+            http::Request::get(UriBuilder::new("https://example.org/x"))
+                .body(())
+                .is_err()
         );
     }
 
