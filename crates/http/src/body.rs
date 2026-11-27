@@ -203,8 +203,10 @@ impl Body {
     /// not valid UTF-8.
     pub async fn text(self) -> Result<String, Error> {
         let bytes = self.bytes().await?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|err| Error::wrap(ErrorKind::Body, "body is not valid UTF-8", err))
+        String::from_utf8(Vec::from(bytes)).map_err(|err| {
+            let utf8_err = err.utf8_error();
+            Error::wrap(ErrorKind::Body, "body is not valid UTF-8", utf8_err)
+        })
     }
 }
 
@@ -225,11 +227,20 @@ async fn collect_stream_limited(stream: ErasedBody, max_bytes: usize) -> Result<
         }
     }
 
-    Ok(match chunks.as_slice() {
-        [] => Bytes::new(),
-        [single] => single.clone(),
-        many => Bytes::from(many.concat()),
-    })
+    let mut iter = chunks.into_iter();
+    let Some(first) = iter.next() else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = iter.next() else {
+        return Ok(first);
+    };
+    let mut merged = Vec::with_capacity(total);
+    merged.extend_from_slice(&first);
+    merged.extend_from_slice(&second);
+    for chunk in iter {
+        merged.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(merged))
 }
 
 impl Default for Body {
@@ -656,5 +667,47 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::BodyTooLarge);
+    }
+
+    #[tokio::test]
+    async fn collects_single_and_multi_chunk_text_and_redacts_invalid_utf8() {
+        use core::str::Utf8Error;
+        use std::string::FromUtf8Error;
+
+        struct SliceStream(&'static [&'static [u8]], usize);
+        impl Stream for SliceStream {
+            type Item = Result<&'static [u8], Infallible>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                let Some(&chunk) = self.0.get(self.1) else {
+                    return Poll::Ready(None);
+                };
+                self.1 += 1;
+                Poll::Ready(Some(Ok(chunk)))
+            }
+        }
+
+        let empty = Body::from_stream(SliceStream(&[b""], 0));
+        assert_eq!(empty.text().await.unwrap(), "");
+
+        let single = Body::from_stream(SliceStream(&[b"hello"], 0));
+        assert_eq!(single.text().await.unwrap(), "hello");
+
+        let multi = Body::from_stream(SliceStream(&[b"", b"hello ", b"", b"world", b"!"], 0));
+        assert_eq!(multi.text().await.unwrap(), "hello world!");
+
+        let payload = b"secret-token\xff\xfe";
+        let invalid = Body::from(&payload[..]).text().await.unwrap_err();
+        assert_eq!(invalid.kind(), ErrorKind::Body);
+        assert_eq!(invalid.to_string(), "body is not valid UTF-8");
+        assert!(invalid.downcast_ref::<FromUtf8Error>().is_none());
+        let utf8 = invalid.downcast_ref::<Utf8Error>().unwrap();
+        assert_eq!(utf8.valid_up_to(), b"secret-token".len());
+        assert_eq!(utf8.error_len(), Some(1));
+        let debug = format!("{invalid:?}");
+        assert!(!debug.contains("secret-token"));
+        assert!(!debug.contains("115, 101, 99"));
     }
 }
