@@ -61,7 +61,7 @@ impl UriBuilder {
     /// Appends a `key=value` query pair, percent-encoding both `key` and `value`.
     pub fn query<T: Display + ?Sized>(mut self, key: &str, value: &T) -> Self {
         self.push_query_sep();
-        encode_unreserved(&mut self.text, key);
+        encode_unreserved_str(&mut self.text, key);
         self.text.push('=');
         encode_unreserved(&mut self.text, value);
         self
@@ -116,7 +116,7 @@ impl UriBuilder {
             return self;
         };
         self.push_query_sep();
-        encode_unreserved(&mut self.text, key);
+        encode_unreserved_str(&mut self.text, key);
         self.text.push('=');
         encode_unreserved(&mut self.text, &first);
         for item in iter {
@@ -150,12 +150,10 @@ impl UriBuilder {
     ///
     /// Fails if the assembled text cannot be parsed as an [`http::uri::PathAndQuery`].
     pub fn build(self) -> Result<Uri, http::Error> {
-        let text = if self.text.is_empty() {
-            "/".to_owned()
-        } else {
-            self.text
-        };
-        Uri::builder().path_and_query(text).build()
+        if self.text.is_empty() {
+            return Ok(Uri::from_static("/"));
+        }
+        Uri::builder().path_and_query(self.text).build()
     }
 
     fn push_query_sep(&mut self) {
@@ -180,21 +178,47 @@ impl TryFrom<UriBuilder> for Uri {
 pub fn header_value<T: Display + ?Sized>(value: &T) -> Result<HeaderValue, http::Error> {
     let mut buf = String::new();
     let _ = write!(buf, "{value}");
-    HeaderValue::from_str(&buf).map_err(http::Error::from)
+    HeaderValue::try_from(buf).map_err(http::Error::from)
+}
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+struct PercentWriter<'a>(&'a mut String);
+
+impl fmt::Write for PercentWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        encode_unreserved_str(self.0, s);
+        Ok(())
+    }
+}
+
+fn is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+fn encode_unreserved_str(out: &mut String, raw: &str) {
+    let bytes = raw.as_bytes();
+    let mut start = 0;
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if !is_unreserved(byte) {
+            if start < idx {
+                out.push_str(&raw[start..idx]);
+            }
+            out.push('%');
+            out.push(char::from(HEX_UPPER[usize::from(byte >> 4)]));
+            out.push(char::from(HEX_UPPER[usize::from(byte & 0x0F)]));
+            start = idx + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&raw[start..]);
+    }
 }
 
 /// Writes `value` into `out` with every byte outside RFC 3986 unreserved characters
 /// (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) percent-encoded in uppercase hex.
 fn encode_unreserved<T: Display + ?Sized>(out: &mut String, value: &T) {
-    let mut raw = String::new();
-    let _ = write!(raw, "{value}");
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
+    let _ = write!(PercentWriter(out), "{value}");
 }
 
 #[cfg(test)]
@@ -272,5 +296,26 @@ mod tests {
             debug,
             r#"UriBuilder { path: "/movie/550", has_query: true }"#
         );
+    }
+
+    #[test]
+    fn streams_multipart_display_and_validates_header_values() {
+        struct Composite<'a>(&'a str, &'a str);
+        impl fmt::Display for Composite<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}/{}?x=1", self.0, self.1)
+            }
+        }
+
+        let uri = UriBuilder::new("/items/")
+            .segment(&Composite("sci", "café"))
+            .query("k 1", &Composite("a", "b~"))
+            .build()
+            .unwrap();
+        assert_eq!(uri, "/items/sci%2Fcaf%C3%A9%3Fx%3D1?k%201=a%2Fb~%3Fx%3D1");
+
+        let hv = header_value(&Composite("v1", "ok")).unwrap();
+        assert_eq!(hv, "v1/ok?x=1");
+        assert!(header_value("bad\nheader").is_err());
     }
 }

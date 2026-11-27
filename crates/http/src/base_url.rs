@@ -79,9 +79,10 @@ impl BaseUrl {
         let combined: PathAndQuery = if self.prefix.is_empty() {
             pq.clone()
         } else {
-            format!("{}{}", self.prefix, pq.as_str())
-                .parse()
-                .map_err(|_| InvalidRequestUri::InvalidJoinedPath)?
+            let mut joined = String::with_capacity(self.prefix.len() + pq.as_str().len());
+            joined.push_str(&self.prefix);
+            joined.push_str(pq.as_str());
+            PathAndQuery::try_from(joined).map_err(|_| InvalidRequestUri::InvalidJoinedPath)?
         };
         let mut parts = http::uri::Parts::default();
         parts.scheme = Some(self.scheme.clone());
