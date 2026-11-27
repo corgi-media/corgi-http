@@ -161,6 +161,42 @@ struct GetEncodedFile {
     download: bool,
 }
 
+#[derive(Clone)]
+struct RedactedToken(String);
+
+impl RedactedToken {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RedactedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedactedToken([REDACTED])")
+    }
+}
+
+fn value(n: &u32) -> u32 {
+    n + 1
+}
+
+#[derive(Endpoint)]
+#[endpoint(GET "/sessions/{guest_id}/{scopeId}", output = ())]
+struct GetProjectedSession<'a> {
+    #[endpoint(path, with = RedactedToken::as_str)]
+    guest_id: RedactedToken,
+    #[endpoint(path = "scopeId", with = RedactedToken::as_str)]
+    scope: &'a RedactedToken,
+    #[endpoint(query, with = RedactedToken::as_str)]
+    session_id: RedactedToken,
+    #[endpoint(query = "alt_session", with = RedactedToken::as_str)]
+    alt: Option<RedactedToken>,
+    #[endpoint(query = "borrow_session", with = RedactedToken::as_str)]
+    borrowed: Option<&'a RedactedToken>,
+    #[endpoint(query, with = value)]
+    next_page: Option<u32>,
+}
+
 struct StubTransport {
     status: StatusCode,
     payload: &'static [u8],
@@ -264,6 +300,40 @@ fn omits_empty_optional_and_collection_parameters() {
     assert!(req.headers().get("if-none-match").is_none());
     assert!(req.headers().get("authorization").is_none());
     assert!(req.headers().get("x-session-token").is_none());
+}
+
+#[test]
+fn projects_non_display_path_and_query_fields_and_omits_none() {
+    let scope = RedactedToken("scope/a".into());
+    let borrowed_tok = RedactedToken("ref+3".into());
+    let with_opt = GetProjectedSession {
+        guest_id: RedactedToken("guest 1".into()),
+        scope: &scope,
+        session_id: RedactedToken("sec&ret".into()),
+        alt: Some(RedactedToken("alt=2".into())),
+        borrowed: Some(&borrowed_tok),
+        next_page: Some(1),
+    };
+    let dbg = format!("{:?} {:?}", with_opt.guest_id, with_opt.session_id);
+    assert!(!dbg.contains("guest 1"));
+    assert!(!dbg.contains("sec&ret"));
+
+    let req_some = with_opt.request().unwrap();
+    assert_eq!(
+        req_some.uri(),
+        "/sessions/guest%201/scope%2Fa?session_id=sec%26ret&alt_session=alt%3D2&borrow_session=ref%2B3&next_page=2"
+    );
+
+    let without_opt = GetProjectedSession {
+        guest_id: RedactedToken("g2".into()),
+        scope: &scope,
+        session_id: RedactedToken("main".into()),
+        alt: None,
+        borrowed: None,
+        next_page: None,
+    };
+    let req_none = without_opt.request().unwrap();
+    assert_eq!(req_none.uri(), "/sessions/g2/scope%2Fa?session_id=main");
 }
 
 #[tokio::test]

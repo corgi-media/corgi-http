@@ -77,3 +77,8 @@ Rejected: Discarding all size hints or applying HTTP/1.1 framing policy in the g
 Decision: Extend `2026-11-26 Redact credentials from Debug and transport error surfaces` to text decoding. `Body::text` and the `ResponseExt` text helpers return `ErrorKind::Body` with a `core::str::Utf8Error` cause on invalid UTF-8. Callers can downcast to `Utf8Error` for the error location.
 Reason: `Utf8Error` preserves the error position and optional length. `FromUtf8Error` also retains the response payload and prints it in `Debug`.
 Rejected: Storing `FromUtf8Error` as the cause of a text decoding failure.
+
+## 2026-11-27 Field-level with function paths on path and query in Endpoint derive
+Decision: Support optional `with = path::to::fn` on `#[endpoint(path)]` and `#[endpoint(query)]` fields in `corgi-http-macros`, passing `&Field` for `path` and `&T` (or projecting `Some(&T)` and omitting `None` on `Option<T>`) for `query` before encoding via `UriBuilder`.
+Reason: Function paths parse without `syn/full`, avoid immediate-closure lints, and let credential types omit `Display` so accidental formatting fails at compile time without a parallel `Encode` trait.
+Rejected: Accepting arbitrary closure expressions in `with`, introducing a public URI encoding trait overlapping `Display` on references, or handwriting `Endpoint` on authenticated endpoints.

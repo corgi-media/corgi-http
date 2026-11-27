@@ -101,9 +101,14 @@ impl Parse for StructSpec {
     }
 }
 
+struct ParamSpec {
+    rename: Option<LitStr>,
+    with: Option<Path>,
+}
+
 enum FieldRole {
-    Path(Option<LitStr>),
-    Query(Option<LitStr>),
+    Path(ParamSpec),
+    Query(ParamSpec),
     QueryMany(Option<LitStr>),
     QueryCsv(Option<LitStr>),
     Header { name: String, sensitive: bool },
@@ -114,19 +119,10 @@ impl Parse for FieldRole {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let role: Ident = input.parse()?;
         if role == "path" {
-            let rename = if input.peek(Token![=]) {
-                input.parse::<Token![=]>()?;
-                Some(input.parse()?)
-            } else {
-                None
-            };
-            if !input.is_empty() {
-                return Err(input.error("unexpected tokens after `path`"));
-            }
-            return Ok(Self::Path(rename));
+            return Ok(Self::Path(parse_param_spec(input, false)?));
         }
         if role == "query" {
-            return Ok(Self::Query(parse_optional_key(input)?));
+            return Ok(Self::Query(parse_param_spec(input, true)?));
         }
         if role == "query_many" {
             return Ok(Self::QueryMany(parse_optional_key(input)?));
@@ -178,6 +174,41 @@ fn is_default_sensitive_header(name: &str) -> bool {
         name,
         "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key"
     )
+}
+
+fn parse_param_spec(input: ParseStream<'_>, is_query: bool) -> Result<ParamSpec> {
+    let rename = if input.peek(Token![=]) {
+        input.parse::<Token![=]>()?;
+        let lit: LitStr = input.parse()?;
+        if is_query && lit.value().is_empty() {
+            return Err(Error::new(
+                lit.span(),
+                "query parameter key must not be empty",
+            ));
+        }
+        Some(lit)
+    } else {
+        None
+    };
+
+    let mut with = None;
+    while !input.is_empty() {
+        input.parse::<Token![,]>()?;
+        if input.is_empty() {
+            break;
+        }
+        let key: Ident = input.parse()?;
+        if key != "with" {
+            return Err(Error::new(key.span(), "expected `with = path::to::fn`"));
+        }
+        if with.is_some() {
+            return Err(Error::new(key.span(), "duplicate `with`"));
+        }
+        input.parse::<Token![=]>()?;
+        with = Some(input.parse()?);
+    }
+
+    Ok(ParamSpec { rename, with })
 }
 
 fn parse_optional_key(input: ParseStream<'_>) -> Result<Option<LitStr>> {
@@ -303,11 +334,13 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
 
     let mut explicit_path_bindings: Vec<(String, usize)> = Vec::new();
     for (idx, pf) in parsed_fields.iter().enumerate() {
-        if let Some(FieldRole::Path(rename)) = &pf.role {
-            let target_name = rename
+        if let Some(FieldRole::Path(spec)) = &pf.role {
+            let target_name = spec
+                .rename
                 .as_ref()
                 .map_or_else(|| strip_raw_prefix(pf.ident), LitStr::value);
-            let span = rename
+            let span = spec
+                .rename
                 .as_ref()
                 .map_or_else(|| pf.ident.span(), LitStr::span);
             if !placeholders_in_path.contains(&target_name) {
@@ -368,7 +401,15 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
                 bound_path_indices.insert(field_idx);
                 let pf = &parsed_fields[field_idx];
                 let ident = pf.ident;
-                uri_chain.push(quote_spanned!(pf.ty.span()=> .segment(&self.#ident)));
+                let with_fn = match &pf.role {
+                    Some(FieldRole::Path(spec)) => spec.with.as_ref(),
+                    _ => None,
+                };
+                if let Some(with_fn) = with_fn {
+                    uri_chain.push(quote! { .segment(&#with_fn(&self.#ident)) });
+                } else {
+                    uri_chain.push(quote_spanned!(pf.ty.span()=> .segment(&self.#ident)));
+                }
             }
         }
     }
@@ -389,13 +430,30 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
                     "unbound field; reference it in `path` or annotate with #[endpoint(query | query_many | query_csv | header = \"...\" | body)]",
                 ));
             }
-            Some(FieldRole::Query(rename)) => {
-                let key = rename.as_ref().map_or(default_key, LitStr::value);
-                uri_chain.push(if is_option_type(pf.ty) {
-                    quote_spanned!(pf.ty.span()=> .query_opt(#key, self.#ident.as_ref()))
+            Some(FieldRole::Query(spec)) => {
+                let key = spec.rename.as_ref().map_or(default_key, LitStr::value);
+                if let Some(with_fn) = &spec.with {
+                    uri_chain.push(if is_option_type(pf.ty) {
+                        let val = Ident::new("__corgi_value", Span::mixed_site());
+                        quote! {
+                            .query_opt(
+                                #key,
+                                ::core::option::Option::map(
+                                    ::core::option::Option::as_ref(&self.#ident),
+                                    |#val| #with_fn(#val),
+                                ),
+                            )
+                        }
+                    } else {
+                        quote! { .query(#key, &#with_fn(&self.#ident)) }
+                    });
                 } else {
-                    quote_spanned!(pf.ty.span()=> .query(#key, &self.#ident))
-                });
+                    uri_chain.push(if is_option_type(pf.ty) {
+                        quote_spanned!(pf.ty.span()=> .query_opt(#key, self.#ident.as_ref()))
+                    } else {
+                        quote_spanned!(pf.ty.span()=> .query(#key, &self.#ident))
+                    });
+                }
             }
             Some(FieldRole::QueryMany(rename)) => {
                 let key = rename.as_ref().map_or(default_key, LitStr::value);

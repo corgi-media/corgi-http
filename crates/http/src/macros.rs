@@ -40,9 +40,17 @@
 //!
 //! Every struct field binds to exactly one role:
 //!
-//! - Implicit `{field_name}` placeholder in `"/path"`, or explicit `#[endpoint(path = "rawName")]`
-//!   when the URI placeholder is a Rust keyword (`{type}`) or camelCase (`{movieId}`).
-//! - `#[endpoint(query)]` or `#[endpoint(query = "key")]`: single `Display` value or `Option<T>`.
+//! - Implicit `{field_name}` placeholder in `"/path"`, or explicit `#[endpoint(path)]` /
+//!   `#[endpoint(path = "rawName")]` when the URI placeholder is a Rust keyword (`{type}`),
+//!   camelCase (`{movieId}`), or paired with `with = path::to::fn`
+//!   (`#[endpoint(path, with = Token::as_str)]`). When `with` is set on `path`, the function
+//!   receives `&Field` and its `Display` output is encoded via
+//!   [`UriBuilder::segment`](crate::UriBuilder::segment).
+//! - `#[endpoint(query)]` or `#[endpoint(query = "key")]` (optionally with
+//!   `, with = path::to::fn`): single `Display` value or `Option<T>`. When `with` is set on
+//!   `query`, the function receives `&T` for required fields, or projects `Some(&T)` and omits
+//!   the parameter when `None` for `Option<T>` fields, passing the result to
+//!   [`UriBuilder`](crate::UriBuilder) so credential types can omit `Display`.
 //! - `#[endpoint(query_many)]` or `#[endpoint(query_many = "key")]`: iterable (or `Option<Iter>`)
 //!   encoded as repeated `key=v1&key=v2` pairs.
 //! - `#[endpoint(query_csv)]` or `#[endpoint(query_csv = "key")]`: iterable (or `Option<Iter>`)

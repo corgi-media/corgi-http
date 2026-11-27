@@ -1,0 +1,5 @@
+error: expected `with = path::to::fn`
+ --> tests/ui/invalid-field-option.rs:6:23
+  |
+6 |     #[endpoint(query, bogus)]
+  |                       ^^^^^
