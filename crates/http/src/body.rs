@@ -39,16 +39,19 @@ pub struct Body {
     kind: Kind,
 }
 
-pub(crate) enum Kind {
+enum Kind {
     Once(Bytes),
-    Stream(ErasedBody),
+    Stream {
+        body: ErasedBody,
+        omit_upper_bound: bool,
+    },
 }
 
 impl fmt::Debug for Body {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             Kind::Once(bytes) => f.debug_tuple("Body::Once").field(&bytes.len()).finish(),
-            Kind::Stream(_) => f.write_str("Body::Stream"),
+            Kind::Stream { .. } => f.write_str("Body::Stream"),
         }
     }
 }
@@ -62,7 +65,8 @@ impl Body {
     }
 
     /// Wraps an arbitrary [`http_body::Body`], avoiding double-boxing when `body` is already [`Body`]
-    /// or [`http_body_util::Empty`], and safely supporting `!Sync` body streams.
+    /// or [`http_body_util::Empty`], and preserving [`http_body::Body::size_hint`] and end-of-stream
+    /// state across `!Sync` body streams.
     pub fn new<B>(body: B) -> Self
     where
         B: HttpBody<Data = Bytes> + Send + 'static,
@@ -76,11 +80,18 @@ impl Body {
             Ok(_) => return Self::empty(),
             Err(body) => body,
         };
+        let size_hint = body.size_hint();
+        let end_stream = body.is_end_stream();
         let synced = SyncBody {
             inner: SyncWrapper::new(body),
+            size_hint,
+            end_stream,
         };
         Self {
-            kind: Kind::Stream(synced.map_err(Error::from_body_error).boxed()),
+            kind: Kind::Stream {
+                body: synced.map_err(Error::from_body_error).boxed(),
+                omit_upper_bound: false,
+            },
         }
     }
 
@@ -95,7 +106,10 @@ impl Body {
             stream: SyncWrapper::new(stream),
         };
         Self {
-            kind: Kind::Stream(body.boxed()),
+            kind: Kind::Stream {
+                body: body.boxed(),
+                omit_upper_bound: false,
+            },
         }
     }
 
@@ -125,7 +139,7 @@ impl Body {
     pub fn as_bytes(&self) -> Option<&Bytes> {
         match &self.kind {
             Kind::Once(bytes) => Some(bytes),
-            Kind::Stream(_) => None,
+            Kind::Stream { .. } => None,
         }
     }
 
@@ -137,13 +151,16 @@ impl Body {
             Kind::Once(bytes) => Some(Self {
                 kind: Kind::Once(bytes.clone()),
             }),
-            Kind::Stream(_) => None,
+            Kind::Stream { .. } => None,
         }
     }
 
     #[cfg(feature = "reqwest")]
-    pub(crate) fn into_kind(self) -> Kind {
-        self.kind
+    pub(crate) fn into_once(self) -> Result<Bytes, Self> {
+        match self.kind {
+            Kind::Once(bytes) => Ok(bytes),
+            kind @ Kind::Stream { .. } => Err(Self { kind }),
+        }
     }
 
     /// Converts this body into a [`Stream`] of non-empty data frames, discarding trailers.
@@ -165,7 +182,7 @@ impl Body {
                 }
                 Ok(bytes)
             }
-            Kind::Stream(stream) => collect_stream_limited(stream, max_bytes).await,
+            Kind::Stream { body, .. } => collect_stream_limited(body, max_bytes).await,
         }
     }
 
@@ -293,22 +310,53 @@ impl HttpBody for Body {
                     Poll::Ready(Some(Ok(Frame::data(mem::take(bytes)))))
                 }
             }
-            Kind::Stream(stream) => Pin::new(stream).poll_frame(cx),
+            Kind::Stream { body, .. } => Pin::new(body).poll_frame(cx),
         }
     }
 
     fn is_end_stream(&self) -> bool {
         match &self.kind {
             Kind::Once(bytes) => bytes.is_empty(),
-            Kind::Stream(stream) => stream.is_end_stream(),
+            Kind::Stream { body, .. } => body.is_end_stream(),
         }
     }
 
     fn size_hint(&self) -> SizeHint {
         match &self.kind {
             Kind::Once(bytes) => SizeHint::with_exact(bytes.len() as u64),
-            Kind::Stream(stream) => stream.size_hint(),
+            Kind::Stream {
+                body,
+                omit_upper_bound,
+            } => {
+                let hint = body.size_hint();
+                if *omit_upper_bound && !body.is_end_stream() {
+                    let mut lower_only = SizeHint::default();
+                    lower_only.set_lower(hint.lower());
+                    lower_only
+                } else {
+                    hint
+                }
+            }
         }
+    }
+}
+
+/// Suppresses the upper bound of [`http_body::Body::size_hint`] on HTTP/1.1 requests that declare
+/// `Trailer` without an explicit `Content-Length`, keeping automatic HTTP/1.1 framing on `chunked`
+/// so trailing headers are not dropped.
+#[cfg(any(test, feature = "hyper", feature = "reqwest"))]
+pub(crate) fn prepare_h1_trailers(request: &mut crate::Request) {
+    let uses_auto_h1_trailers = request.version() == http::Version::HTTP_11
+        && request.headers().contains_key(http::header::TRAILER)
+        && !request.headers().contains_key(http::header::CONTENT_LENGTH);
+    if !uses_auto_h1_trailers {
+        return;
+    }
+    if let Kind::Stream {
+        omit_upper_bound, ..
+    } = &mut request.body_mut().kind
+    {
+        *omit_upper_bound = true;
     }
 }
 
@@ -343,6 +391,8 @@ pin_project! {
     struct SyncBody<B> {
         #[pin]
         inner: SyncWrapper<B>,
+        size_hint: SizeHint,
+        end_stream: bool,
     }
 }
 
@@ -354,15 +404,29 @@ impl<B: HttpBody> HttpBody for SyncBody<B> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        self.project().inner.get_pin_mut().poll_frame(cx)
+        let this = self.project();
+        let mut inner = this.inner.get_pin_mut();
+        let poll = inner.as_mut().poll_frame(cx);
+        if matches!(poll, Poll::Ready(None)) {
+            *this.size_hint = SizeHint::with_exact(0);
+            *this.end_stream = true;
+        } else {
+            *this.size_hint = inner.size_hint();
+            *this.end_stream = inner.is_end_stream();
+        }
+        poll
     }
 
     fn is_end_stream(&self) -> bool {
-        false
+        self.end_stream
     }
 
+    #[allow(
+        clippy::clone_on_copy,
+        reason = "http-body 1.0.x SizeHint implements Clone without Copy"
+    )]
     fn size_hint(&self) -> SizeHint {
-        SizeHint::default()
+        self.size_hint.clone()
     }
 }
 
@@ -413,6 +477,105 @@ mod tests {
         assert_eq!(body.as_bytes(), Some(&Bytes::from_static(b"hello")));
         let cloned = body.try_clone().unwrap();
         assert_eq!(cloned.as_bytes(), Some(&Bytes::from_static(b"hello")));
+    }
+
+    #[tokio::test]
+    async fn preserves_size_hint_end_stream_and_lifetime_for_custom_http_body() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct DropTrackedEmpty(Arc<AtomicBool>);
+        impl Drop for DropTrackedEmpty {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl HttpBody for DropTrackedEmpty {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                Poll::Ready(None)
+            }
+
+            fn is_end_stream(&self) -> bool {
+                true
+            }
+
+            fn size_hint(&self) -> SizeHint {
+                SizeHint::with_exact(0)
+            }
+        }
+
+        let std_empty = Body::new(http_body_util::Empty::<Bytes>::new());
+        assert_eq!(std_empty.as_bytes(), Some(&Bytes::new()));
+        assert!(std_empty.try_clone().is_some());
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let custom_empty = Body::new(DropTrackedEmpty(Arc::clone(&dropped)));
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(custom_empty.as_bytes().is_none());
+        assert!(custom_empty.try_clone().is_none());
+        assert!(custom_empty.is_end_stream());
+        assert_eq!(custom_empty.size_hint().exact(), Some(0));
+        drop(custom_empty);
+        assert!(dropped.load(Ordering::SeqCst));
+
+        struct NonSyncSizedBody {
+            chunk: core::cell::Cell<Option<&'static [u8]>>,
+            _pinned: core::marker::PhantomPinned,
+        }
+
+        impl HttpBody for NonSyncSizedBody {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+                let chunk = self.as_ref().get_ref().chunk.take();
+                Poll::Ready(chunk.map(|b| Ok(Frame::data(Bytes::from_static(b)))))
+            }
+
+            fn is_end_stream(&self) -> bool {
+                self.chunk.get().is_none()
+            }
+
+            fn size_hint(&self) -> SizeHint {
+                let len = self.chunk.get().map_or(0, <[u8]>::len);
+                SizeHint::with_exact(len as u64)
+            }
+        }
+
+        let mut req = http::Request::post("/upload")
+            .header(http::header::TRAILER, "x-checksum")
+            .body(Body::new(NonSyncSizedBody {
+                chunk: core::cell::Cell::new(Some(b"hello sized")),
+                _pinned: core::marker::PhantomPinned,
+            }))
+            .unwrap();
+        assert_eq!(req.body().size_hint().exact(), Some(11));
+        prepare_h1_trailers(&mut req);
+        assert_eq!(req.body().size_hint().lower(), 11);
+        assert_eq!(req.body().size_hint().upper(), None);
+
+        let mut sized = Body::new(NonSyncSizedBody {
+            chunk: core::cell::Cell::new(Some(b"hello sized")),
+            _pinned: core::marker::PhantomPinned,
+        });
+        assert!(sized.as_bytes().is_none());
+        assert!(!sized.is_end_stream());
+        assert_eq!(sized.size_hint().exact(), Some(11));
+
+        let frame = poll_fn(|cx| Pin::new(&mut sized).poll_frame(cx)).await;
+        let data = frame.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(data, Bytes::from_static(b"hello sized"));
+        assert!(sized.is_end_stream());
+        assert_eq!(sized.size_hint().exact(), Some(0));
     }
 
     #[tokio::test]

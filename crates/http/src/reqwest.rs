@@ -13,17 +13,18 @@
 
 pub use ::reqwest::Client;
 
-use crate::body::{Body, Kind};
+use crate::body::{Body, prepare_h1_trailers};
 use crate::error::{BoxError, Error, ErrorKind, error_chain, is_timeout_error};
 use crate::transport::Transport;
 use crate::{Request, Response};
 
 impl Transport for ::reqwest::Client {
-    async fn send(&self, request: Request) -> Result<Response, Error> {
+    async fn send(&self, mut request: Request) -> Result<Response, Error> {
+        prepare_h1_trailers(&mut request);
         let (parts, body) = request.into_parts();
-        let reqwest_body = match body.into_kind() {
-            Kind::Once(bytes) => ::reqwest::Body::from(bytes),
-            Kind::Stream(stream) => ::reqwest::Body::wrap(stream),
+        let reqwest_body = match body.into_once() {
+            Ok(bytes) => ::reqwest::Body::from(bytes),
+            Err(stream) => ::reqwest::Body::wrap(stream),
         };
         let http_request = http::Request::from_parts(parts, reqwest_body);
         let reqwest_request = ::reqwest::Request::try_from(http_request)

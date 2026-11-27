@@ -17,7 +17,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use corgi_http::bytes::Bytes;
-use corgi_http::http::header::{AUTHORIZATION, HOST, LOCATION};
+use corgi_http::http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, HOST, LOCATION, TRAILER, TRANSFER_ENCODING,
+};
 use corgi_http::http::{HeaderValue, StatusCode};
 use corgi_http::macros::Endpoint;
 use corgi_http::tower::{ServiceTransport, TransportService};
@@ -166,7 +168,12 @@ async fn spawn_echo_server() -> (SocketAddr, Arc<AtomicUsize>) {
                             .unwrap_or("")
                             .to_owned();
                         let host = req.headers().get(HOST).cloned();
-                        let body_bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let len = req.headers().get(CONTENT_LENGTH).cloned();
+                        let te = req.headers().get(TRANSFER_ENCODING).cloned();
+                        let collected = req.into_body().collect().await.unwrap();
+                        let trailers = collected.trailers();
+                        let checksum = trailers.and_then(|t| t.get("x-checksum")).cloned();
+                        let body_bytes = collected.to_bytes();
                         let body = String::from_utf8_lossy(&body_bytes).into_owned();
                         let payload = serde_json::json!({
                             "path": path,
@@ -181,6 +188,15 @@ async fn spawn_echo_server() -> (SocketAddr, Arc<AtomicUsize>) {
                             .unwrap();
                         if let Some(host) = host {
                             response.headers_mut().insert("x-echo-host", host);
+                        }
+                        if let Some(len) = len {
+                            response.headers_mut().insert("x-echo-len", len);
+                        }
+                        if let Some(te) = te {
+                            response.headers_mut().insert("x-echo-te", te);
+                        }
+                        if let Some(checksum) = checksum {
+                            response.headers_mut().insert("x-echo-checksum", checksum);
                         }
                         Ok::<_, Infallible>(response)
                     }
@@ -338,6 +354,86 @@ async fn erased_client_streams_non_sync_non_unpin_uploads_and_classifies_connect
         .unwrap();
     let echoed: Echo = client.send(req).await.unwrap().json().await.unwrap();
     assert_eq!(echoed.body, "hello stream");
+
+    struct ExactTrailerBody {
+        step: u8,
+    }
+
+    impl http_body::Body for ExactTrailerBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            self.step += 1;
+            match self.step {
+                1 => {
+                    let data = Bytes::from_static(b"abc");
+                    Poll::Ready(Some(Ok(http_body::Frame::data(data))))
+                }
+                2 => {
+                    let mut trailers = corgi_http::http::HeaderMap::new();
+                    trailers.insert("x-checksum", HeaderValue::from_static("crc32-ok"));
+                    Poll::Ready(Some(Ok(http_body::Frame::trailers(trailers))))
+                }
+                _ => Poll::Ready(None),
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.step >= 2
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            let len = if self.step == 0 { 3 } else { 0 };
+            http_body::SizeHint::with_exact(len)
+        }
+    }
+
+    let raw_hyper: HyperClient<HttpConnector, Body> =
+        HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let hyper_client = Client::new(raw_hyper);
+    for transport in [&client, &hyper_client] {
+        let sized_req = Request::post(format!("http://{addr}/sized"))
+            .body(Body::new(Full::new(Bytes::from_static(b"sized-upload"))))
+            .unwrap();
+        let sized_resp = transport.send(sized_req).await.unwrap();
+        assert_eq!(sized_resp.headers()["x-echo-len"], "12");
+        assert!(sized_resp.headers().get("x-echo-te").is_none());
+        let sized_echo: Echo = sized_resp.json().await.unwrap();
+        assert_eq!(sized_echo.body, "sized-upload");
+
+        let trailer_req = Request::post(format!("http://{addr}/trailers"))
+            .header(TRAILER, "x-checksum")
+            .body(Body::new(ExactTrailerBody { step: 0 }))
+            .unwrap();
+        let trailer_resp = transport.send(trailer_req).await.unwrap();
+        assert!(trailer_resp.headers().get("x-echo-len").is_none());
+        assert_eq!(trailer_resp.headers()["x-echo-te"], "chunked");
+        assert_eq!(trailer_resp.headers()["x-echo-checksum"], "crc32-ok");
+        let trailer_echo: Echo = trailer_resp.json().await.unwrap();
+        assert_eq!(trailer_echo.body, "abc");
+    }
+
+    let inspect_svc = tower::service_fn(|mut req: Request| async move {
+        req.headers_mut().remove(TRAILER);
+        let exact = http_body::Body::size_hint(req.body()).exact();
+        assert_eq!(exact, Some(3));
+        Ok::<_, Infallible>(
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    });
+    let tower_req = Request::post("http://example.invalid/trailers")
+        .header(TRAILER, "x-checksum")
+        .body(Body::new(ExactTrailerBody { step: 0 }))
+        .unwrap();
+    let tower_client = ServiceTransport::new(inspect_svc);
+    tower_client.send(tower_req).await.unwrap();
 
     let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_addr = dead_listener.local_addr().unwrap();
