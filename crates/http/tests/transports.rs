@@ -413,6 +413,11 @@ async fn spawn_partial_body_server() -> SocketAddr {
         while let Ok((mut socket, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let request_line = read_request_line(&mut socket).await;
+                if request_line.starts_with(b"GET /stall-headers ")
+                    || request_line.starts_with(b"GET /stall-headers?")
+                {
+                    core::future::pending::<()>().await;
+                }
                 let is_truncate = request_line.starts_with(b"GET /truncate ")
                     || request_line.starts_with(b"GET /truncate?");
                 let _ = socket
@@ -548,6 +553,26 @@ async fn reqwest_body_stream_errors_classify_timeout_and_hide_urls() {
     assert_eq!(direct_err.kind(), ErrorKind::Timeout);
     assert_eq!(direct_err.to_string(), "body stream timed out");
     assert_error_chain_redacts(&direct_err, key);
+
+    // 4. Pre-header transport timeout maps to `ErrorKind::Timeout` with transport timeout message.
+    let pre_header_err = tokio::time::timeout(Duration::from_secs(5), async {
+        let client = Client::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(250))
+                .build()
+                .unwrap(),
+        );
+        let req = Request::get(format!("http://{addr}/stall-headers?api_key={key}"))
+            .body(Body::empty())
+            .unwrap();
+        client.send(req).await.unwrap_err()
+    })
+    .await
+    .expect("pre-header timeout case must complete before test deadline");
+    assert_eq!(pre_header_err.kind(), ErrorKind::Timeout);
+    assert_eq!(pre_header_err.to_string(), "reqwest transport timed out");
+    assert_error_chain_redacts(&pre_header_err, key);
 }
 
 #[tokio::test]

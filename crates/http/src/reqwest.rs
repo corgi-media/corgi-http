@@ -85,19 +85,21 @@ fn is_reqwest_timeout(err: &::reqwest::Error) -> bool {
     err.is_timeout() || is_timeout_error(err)
 }
 
-fn classify_reqwest_error(message: &'static str, err: ::reqwest::Error) -> Error {
-    let kind = if is_reqwest_timeout(&err) {
-        ErrorKind::Timeout
-    } else if err.is_connect() {
-        ErrorKind::Transport
-    } else if err.is_builder() {
-        ErrorKind::InvalidRequest
-    } else if err.is_body() || err.is_decode() {
-        ErrorKind::Body
+fn classify_reqwest_error(default_message: &'static str, err: ::reqwest::Error) -> Error {
+    if is_reqwest_timeout(&err) {
+        wrap_reqwest_error(ErrorKind::Timeout, "reqwest transport timed out", err)
     } else {
-        ErrorKind::Transport
-    };
-    wrap_reqwest_error(kind, message, err)
+        let kind = if err.is_connect() {
+            ErrorKind::Transport
+        } else if err.is_builder() {
+            ErrorKind::InvalidRequest
+        } else if err.is_body() || err.is_decode() {
+            ErrorKind::Body
+        } else {
+            ErrorKind::Transport
+        };
+        wrap_reqwest_error(kind, default_message, err)
+    }
 }
 
 fn wrap_reqwest_error(kind: ErrorKind, message: &'static str, err: ::reqwest::Error) -> Error {
