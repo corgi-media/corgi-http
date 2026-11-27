@@ -51,5 +51,9 @@
 //!   automatically via [`http::HeaderValue::set_sensitive`], hiding their values in `HeaderMap`
 //!   `Debug` output and disabling HTTP/2 header indexing).
 //! - `#[endpoint(body)]`: at most one `serde::Serialize` field encoded as `application/json`.
+//!
+//! Optional query and header fields are detected syntactically from an `Option<...>` type path
+//! (`Option<T>`, `core::option::Option<T>`, or `std::option::Option<T>`); type aliases hiding
+//! `Option` are treated as required fields.
 
 pub use corgi_http_macros::Endpoint;

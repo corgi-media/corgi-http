@@ -593,7 +593,10 @@ fn is_placeholder_name(name: &str) -> bool {
 
 fn strip_raw_prefix(ident: &Ident) -> String {
     let s = ident.to_string();
-    s.strip_prefix("r#").map_or(s.clone(), str::to_owned)
+    match s.strip_prefix("r#") {
+        Some(stripped) => stripped.to_owned(),
+        None => s,
+    }
 }
 
 fn is_option_type(ty: &Type) -> bool {

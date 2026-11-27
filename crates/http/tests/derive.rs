@@ -145,6 +145,14 @@ struct GetAccount<'a> {
     api_key: &'a str,
 }
 
+#[derive(Endpoint)]
+#[endpoint(GET "/{type}", output = ())]
+struct GetRawKeyword<'a> {
+    r#type: &'a str,
+    #[endpoint(query)]
+    r#in: core::option::Option<&'a str>,
+}
+
 struct StubTransport {
     status: StatusCode,
     payload: &'static [u8],
@@ -214,6 +222,12 @@ fn handwritten_and_derived_endpoints_share_identical_wire_requests() {
     .unwrap();
     assert!(account_req.headers()["x-api-key"].is_sensitive());
     assert!(!format!("{account_req:?}").contains("key-secret"));
+
+    let raw_kw = GetRawKeyword {
+        r#type: "tv/show",
+        r#in: Some("us"),
+    };
+    assert_eq!(raw_kw.request().unwrap().uri(), "/tv%2Fshow?in=us");
 }
 
 #[test]
