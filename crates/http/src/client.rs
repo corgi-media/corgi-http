@@ -9,14 +9,23 @@ use crate::transport::Transport;
 use crate::{Request, Response};
 
 type BoxFuture<'a> = Pin<Box<dyn Future<Output = Result<Response, Error>> + Send + 'a>>;
+#[cfg(feature = "tower")]
+pub(crate) type OwnedBoxFuture = Pin<Box<dyn Future<Output = Result<Response, Error>> + Send>>;
 
 trait ErasedTransport: Send + Sync {
     fn send_boxed(&self, request: Request) -> BoxFuture<'_>;
+    #[cfg(feature = "tower")]
+    fn send_owned(self: Arc<Self>, request: Request) -> OwnedBoxFuture;
 }
 
-impl<T: Transport> ErasedTransport for T {
+impl<T: Transport + 'static> ErasedTransport for T {
     fn send_boxed(&self, request: Request) -> BoxFuture<'_> {
         Box::pin(self.send(request))
+    }
+
+    #[cfg(feature = "tower")]
+    fn send_owned(self: Arc<Self>, request: Request) -> OwnedBoxFuture {
+        Box::pin(async move { self.send(request).await })
     }
 }
 
@@ -44,9 +53,20 @@ impl Client {
     ///
     /// Middleware added last runs first: `client.with(auth).with(base_url)` resolves `base_url`
     /// before `auth` inspects the destination host and injects credentials.
+    ///
+    /// Each `Client::with` call adds a dynamically-dispatched layer around an already type-erased
+    /// `Client`. When wrapping a concrete [`Transport`] up front, prefer composing static [`Stack`]
+    /// layers via [`Transport::with`] before calling [`Client::new`] (for example
+    /// `Client::new(transport.with(auth).with(base_url))`) so the entire stack shares one
+    /// allocation per request.
     #[must_use]
     pub fn with<M: Middleware + 'static>(self, middleware: M) -> Self {
         Self(Arc::new(Stack::new(middleware, self)))
+    }
+
+    #[cfg(feature = "tower")]
+    pub(crate) fn send_owned(&self, request: Request) -> OwnedBoxFuture {
+        Arc::clone(&self.0).send_owned(request)
     }
 
     /// Sends a raw HTTP [`Request`] and returns the [`Response`].

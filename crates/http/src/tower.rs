@@ -15,6 +15,7 @@
 //!   [`Transport::send`] expresses concurrency and backpressure inside the returned future rather
 //!   than via pre-flight readiness polling.
 
+use core::any::Any;
 use core::future::poll_fn;
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -27,7 +28,7 @@ use tower_service::Service;
 use crate::body::Body;
 use crate::error::{BoxError, Error, ErrorKind};
 use crate::transport::Transport;
-use crate::{Request, Response};
+use crate::{Client, Request, Response};
 
 /// Adapts a clonable [`tower_service::Service`] into a [`Transport`].
 #[derive(Debug, Clone)]
@@ -111,6 +112,10 @@ impl<T: Transport + 'static> Service<Request> for TransportService<T> {
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
+        let inner: &T = &self.transport;
+        if let Some(client) = (inner as &dyn Any).downcast_ref::<Client>() {
+            return client.send_owned(request);
+        }
         let transport = Arc::clone(&self.transport);
         Box::pin(async move { transport.send(request).await })
     }

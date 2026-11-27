@@ -723,6 +723,18 @@ async fn tower_service_and_transport_round_trip_with_readiness() {
     let resp = service.call(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     assert_eq!(resp.text().await.unwrap(), "tower-ok");
+
+    let raw_svc = ReadyCheckedService::default();
+    let base_url = BaseUrl::new("http://example.invalid/v1").unwrap();
+    let erased = Client::new(ServiceTransport::new(raw_svc).with(base_url));
+    let mut erased_service = TransportService::new(erased);
+    let rel_req = Request::get("/ping").body(Body::empty()).unwrap();
+    core::future::poll_fn(|cx| erased_service.poll_ready(cx))
+        .await
+        .unwrap();
+    let erased_resp = erased_service.call(rel_req).await.unwrap();
+    assert_eq!(erased_resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(erased_resp.text().await.unwrap(), "tower-ok");
 }
 
 #[tokio::test]
