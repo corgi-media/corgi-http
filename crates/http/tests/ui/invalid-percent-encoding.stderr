@@ -1,0 +1,5 @@
+error: invalid percent-encoding in endpoint path; expected `%XX`
+ --> tests/ui/invalid-percent-encoding.rs:4:16
+  |
+4 | #[endpoint(GET "/files/100%", output = ())]
+  |                ^^^^^^^^^^^^^

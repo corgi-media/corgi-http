@@ -153,6 +153,14 @@ struct GetRawKeyword<'a> {
     r#in: core::option::Option<&'a str>,
 }
 
+#[derive(Endpoint)]
+#[endpoint(GET "/files/my%20item%3Fv1/{id}", output = ())]
+struct GetEncodedFile {
+    id: u32,
+    #[endpoint(query)]
+    download: bool,
+}
+
 struct StubTransport {
     status: StatusCode,
     payload: &'static [u8],
@@ -228,6 +236,13 @@ fn handwritten_and_derived_endpoints_share_identical_wire_requests() {
         r#in: Some("us"),
     };
     assert_eq!(raw_kw.request().unwrap().uri(), "/tv%2Fshow?in=us");
+
+    let encoded_path = GetEncodedFile {
+        id: 42,
+        download: true,
+    };
+    let file_uri = encoded_path.request().unwrap().uri().clone();
+    assert_eq!(file_uri, "/files/my%20item%3Fv1/42?download=true");
 }
 
 #[test]

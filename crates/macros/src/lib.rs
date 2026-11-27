@@ -572,6 +572,18 @@ fn parse_path_template(path_lit: &LitStr) -> Result<Vec<TemplatePart>> {
                 parts.push(TemplatePart::Placeholder(placeholder));
             }
             '}' => return Err(err("unmatched `}` in endpoint path".into())),
+            '%' => match (chars.next(), chars.next()) {
+                (Some(hi), Some(lo)) if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() => {
+                    literal.push('%');
+                    literal.push(hi);
+                    literal.push(lo);
+                }
+                _ => {
+                    return Err(err(
+                        "invalid percent-encoding in endpoint path; expected `%XX`".into(),
+                    ));
+                }
+            },
             c if c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:@/".contains(c) => literal.push(c),
             c => return Err(err(format!("character `{c}` is not valid in a URI path"))),
         }
