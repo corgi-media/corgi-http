@@ -200,7 +200,9 @@ impl Body {
     /// # Errors
     ///
     /// Fails if reading fails, the body exceeds [`DEFAULT_MAX_RESPONSE_BYTES`], or the payload is
-    /// not valid UTF-8.
+    /// not valid UTF-8. Invalid UTF-8 returns [`ErrorKind::Body`] with a [`core::str::Utf8Error`]
+    /// cause containing only the error position and, when known, the length of the invalid
+    /// sequence.
     pub async fn text(self) -> Result<String, Error> {
         let bytes = self.bytes().await?;
         String::from_utf8(Vec::from(bytes)).map_err(|err| {

@@ -67,3 +67,13 @@ Rejected: Text heuristics on `Debug`/`Display`, adding `tokio`/`tower` to normal
 Decision: Implement `TryFrom<UriBuilder> for http::Uri`, widen `UriBuilder::query_opt` to accept `Option<T>` (`T: Display`, where explicit turbofish on borrowed options uses `::<&U>` or relies on inference rather than `::<U>`), and add `Body::json` (`json` feature, returning `Result<Body, Error>` with redacted `json::CodecError`) instead of introducing a parallel fluent `RequestBuilder` or `RequestExt`.
 Reason: Keeps `http::Request<Body>` as the sole request builder and exchange type while letting imperative callers pass `UriBuilder` directly to `Request::get`/`post`, pass `Option<&str>` or `Option<u32>` without `.as_ref()` (matching `query_many_opt`/`query_csv_opt`), and serialize JSON request bodies symmetrically with `ResponseExt::json`.
 Rejected: Top-level method free functions (`get`/`post`), a `RequestExt::execute` trait duplicating `Client::send`, keeping `Option<&T>` on `query_opt` (which still forces `.as_ref()` on `Copy` scalars like `Option<u32>`), or a custom `RequestBuilder` wrapper.
+
+## 2026-11-27 Preserve request body metadata and HTTP/1.1 trailers
+Decision: Preserve size hints and end-of-stream state when wrapping HTTP bodies, including `!Sync` streams. For streaming HTTP/1.1 requests with `Trailer` and no explicit `Content-Length`, the reqwest and hyper transports hide the upper size bound before dispatch so the client can use chunked framing.
+Reason: Exact size hints let clients infer `Content-Length` for ordinary uploads. With trailers, that inference can prevent the trailers from being sent.
+Rejected: Discarding all size hints or applying HTTP/1.1 framing policy in the generic Tower adapter.
+
+## 2026-11-27 Redact invalid UTF-8 body errors
+Decision: Extend `2026-11-26 Redact credentials from Debug and transport error surfaces` to text decoding. `Body::text` and the `ResponseExt` text helpers return `ErrorKind::Body` with a `core::str::Utf8Error` cause on invalid UTF-8. Callers can downcast to `Utf8Error` for the error location.
+Reason: `Utf8Error` preserves the error position and optional length. `FromUtf8Error` also retains the response payload and prints it in `Debug`.
+Rejected: Storing `FromUtf8Error` as the cause of a text decoding failure.

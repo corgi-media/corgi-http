@@ -30,6 +30,8 @@
 //!
 //! - Positional `METHOD`: `GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, or `DELETE`.
 //! - Positional `"/path"`: origin-form path template validated at compile time.
+//!   Literal `%HH` sequences must use two ASCII hexadecimal digits. The macro preserves these
+//!   sequences as written and rejects malformed ones at compile time.
 //! - `output = ResponseType` (required).
 //! - `api = path::to::ApiImpl` (optional; defaults to [`json::StdApi`](crate::json::StdApi)).
 //! - `max_response_bytes = <expr>` (optional; defaults to [`DEFAULT_MAX_RESPONSE_BYTES`](crate::DEFAULT_MAX_RESPONSE_BYTES)).
