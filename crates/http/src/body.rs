@@ -211,8 +211,14 @@ impl Body {
 }
 
 async fn collect_stream_limited(stream: ErasedBody, max_bytes: usize) -> Result<Bytes, Error> {
+    enum Acc {
+        Empty,
+        Single(Bytes),
+        Buffered(Vec<u8>),
+    }
+
     let mut stream = pin!(stream);
-    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut acc = Acc::Empty;
     let mut total = 0usize;
 
     while let Some(frame) = poll_fn(|cx| stream.as_mut().poll_frame(cx)).await {
@@ -222,25 +228,34 @@ async fn collect_stream_limited(stream: ErasedBody, max_bytes: usize) -> Result<
                     .checked_add(data.len())
                     .filter(|&sum| sum <= max_bytes)
                     .ok_or_else(|| Error::body_too_large(max_bytes))?;
-                chunks.push(data);
+                acc = match acc {
+                    Acc::Empty => Acc::Single(data),
+                    Acc::Single(first) => {
+                        let cap = total.max(64).min(max_bytes);
+                        let mut buf = Vec::with_capacity(cap);
+                        buf.extend_from_slice(&first);
+                        buf.extend_from_slice(&data);
+                        Acc::Buffered(buf)
+                    }
+                    Acc::Buffered(mut buf) => {
+                        if total > buf.capacity() {
+                            let doubled = buf.capacity().saturating_mul(2);
+                            let target = doubled.max(total).min(max_bytes);
+                            buf.reserve_exact(target - buf.len());
+                        }
+                        buf.extend_from_slice(&data);
+                        Acc::Buffered(buf)
+                    }
+                };
             }
         }
     }
 
-    let mut iter = chunks.into_iter();
-    let Some(first) = iter.next() else {
-        return Ok(Bytes::new());
-    };
-    let Some(second) = iter.next() else {
-        return Ok(first);
-    };
-    let mut merged = Vec::with_capacity(total);
-    merged.extend_from_slice(&first);
-    merged.extend_from_slice(&second);
-    for chunk in iter {
-        merged.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(merged))
+    Ok(match acc {
+        Acc::Empty => Bytes::new(),
+        Acc::Single(single) => single,
+        Acc::Buffered(buf) => Bytes::from(buf),
+    })
 }
 
 impl Default for Body {
@@ -709,5 +724,56 @@ mod tests {
         let debug = format!("{invalid:?}");
         assert!(!debug.contains("secret-token"));
         assert!(!debug.contains("115, 101, 99"));
+    }
+
+    #[tokio::test]
+    async fn merges_small_frames_incrementally_within_byte_limit() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct ByteByByte {
+            remaining: usize,
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl Stream for ByteByByte {
+            type Item = Result<Bytes, Infallible>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                if self.remaining == 0 {
+                    return Poll::Ready(None);
+                }
+                self.remaining -= 1;
+                self.polls.fetch_add(1, Ordering::Relaxed);
+                Poll::Ready(Some(Ok(Bytes::from(vec![b'x']))))
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let ok_stream = ByteByByte {
+            remaining: 4096,
+            polls: Arc::clone(&polls),
+        };
+        let collected = Body::from_stream(ok_stream)
+            .collect_limited(4096)
+            .await
+            .unwrap();
+        assert_eq!(collected.len(), 4096);
+        assert!(collected.iter().all(|&b| b == b'x'));
+        assert_eq!(polls.load(Ordering::Relaxed), 4096);
+
+        let abort_polls = Arc::new(AtomicUsize::new(0));
+        let over_stream = ByteByByte {
+            remaining: 200,
+            polls: Arc::clone(&abort_polls),
+        };
+        let err = Body::from_stream(over_stream)
+            .collect_limited(100)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BodyTooLarge);
+        assert_eq!(abort_polls.load(Ordering::Relaxed), 101);
     }
 }
