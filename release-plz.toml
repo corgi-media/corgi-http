@@ -1,0 +1,14 @@
+[workspace]
+changelog_update = false
+git_release_enable = false
+git_tag_enable = false
+# Keep the registry check independent of the workspace's vVERSION tag.
+git_tag_name = "{{ package }}-v{{ version }}"
+
+[[package]]
+name = "corgi-http"
+publish_all_features = true
+
+[[package]]
+name = "xtask"
+release = false

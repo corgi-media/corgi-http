@@ -1,0 +1,50 @@
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rust:
+    uses: corgi-media/.github/.github/workflows/rust.yml@main
+
+  publish:
+    if: github.repository == 'corgi-media/corgi-http'
+    needs: rust
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Verify release tag
+        run: |
+          cargo metadata --no-deps --locked --format-version 1 | jq -e --arg tag "$GITHUB_REF_NAME" '
+            [.packages[] | select(.name == "corgi-http" or .name == "corgi-http-macros")] as $crates |
+            if ($crates | length) == 2 and all($crates[]; "v\(.version)" == $tag)
+            then "Release tag \($tag) matches both crate versions"
+            else error("Release tag \($tag) must match both crate versions (vVERSION)")
+            end
+          '
+
+      - name: Publish to crates.io
+        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_PLZ_LOG: info
