@@ -15,9 +15,12 @@
 //! - [`UriBuilder`] omits query parameters in `Debug`, [`Body`] and `json::JsonError` omit raw
 //!   payload bytes in `Debug`, and default JSON decode errors report only error category, line, and
 //!   column.
-//! - [`Request`] is an alias for [`http::Request`]; formatting a raw `http::Request` or
-//!   [`http::Uri`] with `Debug` still includes any query parameters present in its URI.
-//! - Redirect and `Referer` policies belong to the underlying client (for example
+//! - `Debug` output for a raw [`Request`] or [`http::Uri`] includes the path and query. A
+//!   [`UriBuilder`] still shows its path, which can contain credentials. For request logs, record
+//!   the method, an application-defined endpoint template, and the response status.
+//! - Redirects followed inside the underlying client bypass this client's middleware, including
+//!   destination validation. For credentials in paths or queries, disable automatic redirects
+//!   and `Referer` forwarding in the underlying client (for example with
 //!   `reqwest::ClientBuilder::redirect` and `reqwest::ClientBuilder::referer`).
 //!
 //! # Features
