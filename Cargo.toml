@@ -3,7 +3,7 @@ members = ["crates/*", "xtask"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -11,13 +11,17 @@ repository = "https://github.com/corgi-media/corgi-http"
 
 [workspace.dependencies]
 bytes = "1"
-corgi-http-macros = { path = "crates/macros", version = "=0.1.0" }
+corgi-http-macros = { path = "crates/macros", version = "=0.2.0" }
 futures-core = { version = "0.3", default-features = false }
 http = { version = "1", default-features = false, features = ["std"] }
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false }
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2"] }
+hyper-util = { version = "0.1", default-features = false, features = [
+  "client-legacy",
+  "http1",
+  "http2",
+] }
 pin-project-lite = "0.2"
 proc-macro2 = "1"
 quote = "1"

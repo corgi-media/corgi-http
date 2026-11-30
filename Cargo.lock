@@ -40,7 +40,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "corgi-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "corgi-http-macros",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "corgi-http-macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http",
  "proc-macro2",
@@ -965,7 +965,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "yoke"
