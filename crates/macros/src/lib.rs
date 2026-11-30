@@ -501,6 +501,7 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let method = &spec.method;
+    let path_lit = &spec.path;
     let output = &spec.output;
 
     let max_bytes_fn = spec.max_response_bytes.as_ref().map(|expr| {
@@ -535,6 +536,10 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
         impl #impl_generics ::corgi_http::Endpoint for #name #ty_generics #where_clause {
             type Output = #output;
             type Error = <#api as ::corgi_http::json::Api>::Error;
+
+            fn path_template(&self) -> ::core::option::Option<::corgi_http::EndpointTemplate> {
+                ::core::option::Option::Some(::corgi_http::EndpointTemplate::new(#path_lit))
+            }
 
             #max_bytes_fn
 

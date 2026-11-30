@@ -92,3 +92,13 @@ Rejected: Appending implicitly, which would change request semantics for headers
 Decision: Use the workspace `http` dependency in the proc macro to validate and normalize header names during expansion.
 Reason: The shared parser enforces the same name limits as the HTTP types that the expanded code uses.
 Rejected: Keeping a separate header syntax check in the proc macro.
+
+## 2026-11-30 Balance diagnostic detail with credential redaction
+Decision: Supersedes the `CodecError` and nested `reqwest` cause-dropping details of `2026-11-26 Redact credentials from Debug and transport error surfaces` and `2026-11-26 Typed timeout detection and JSON/wrapped-URL redaction`: remove `json::CodecError` so `StdApi`, `Body::json`, and `ResponseExt::json` expose `serde_json::Error` directly, and strip URLs only on direct `reqwest::Error` causes instead of dropping wrapped cause chains.
+Reason: Truncating JSON decode errors to category/line/column and dropping wrapped transport causes obscures schema mismatches and underlying network failures during SDK troubleshooting, while headers, `UriBuilder`, `Body`/`JsonError::Status` debug output, and direct `reqwest::Error::without_url()` still protect credential carriers. Causes wrapped by caller-defined error types are the caller's redaction boundary; `corgi-http` does not scan or rewrite foreign error chains.
+Rejected: Maintaining global `CodecError` truncation, discarding entire wrapped `source()` chains, or text-replacing URLs inside opaque wrapper `Display` output.
+
+## 2026-11-30 Endpoint path templates and safe reqwest client builder
+Decision: Add `EndpointTemplate` and `Endpoint::path_template` (auto-implemented by `#[derive(Endpoint)]` and attached to `Request::extensions` in `execute`), plus `reqwest::client_builder()` pre-configured with `redirect(Policy::none())` and `referer(false)`.
+Reason: Gives logging and metrics middleware direct access to redacted route templates through standard `http::Extensions` without exposing path parameters or queries (accepting `http::Extensions`'s small per-request allocation on `execute`), and makes safe `reqwest` redirect/referer defaults one call away without dictating TLS or timeout choices.
+Rejected: Requiring callers to duplicate route templates outside `#[derive(Endpoint)]`, adding custom logging hooks on `Client`, or relying solely on prose warnings for `reqwest` redirect safety.

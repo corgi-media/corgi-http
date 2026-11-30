@@ -52,8 +52,9 @@ impl Error {
     /// Creates an error with `kind`, `message`, and an underlying `source` cause.
     ///
     /// When the `reqwest` feature is enabled, any URL attached to a direct `reqwest::Error` cause
-    /// is stripped, and causes that still retain an immutable nested `reqwest` URL are omitted so
-    /// query credentials cannot leak through [`Debug`] or [`Error::source`](core::error::Error::source).
+    /// is stripped via `without_url()` so query credentials do not leak through [`Debug`] or
+    /// [`Error::source`](core::error::Error::source), while preserving nested error chains for
+    /// diagnostics.
     #[must_use]
     pub fn wrap<E>(kind: ErrorKind, message: &'static str, source: E) -> Self
     where
@@ -61,13 +62,11 @@ impl Error {
     {
         let source = source.into();
         #[cfg(feature = "reqwest")]
-        let source = crate::reqwest::sanitize_boxed_source(source);
-        #[cfg(not(feature = "reqwest"))]
-        let source = Some(source);
+        let source = crate::reqwest::strip_direct_reqwest_url(source);
         Self {
             kind,
             message,
-            source,
+            source: Some(source),
         }
     }
 
@@ -82,8 +81,8 @@ impl Error {
     }
 
     /// Converts a boxed dynamic error into [`Error`], preserving an existing [`Error`]'s
-    /// classification and message while redacting unsafe nested URLs, delegating `reqwest` errors
-    /// to URL-stripping classification, and mapping timeout causes to [`ErrorKind::Timeout`].
+    /// classification and message, delegating direct `reqwest` errors to URL-stripping
+    /// classification, and mapping timeout causes to [`ErrorKind::Timeout`].
     pub(crate) fn from_boxed(
         source: BoxError,
         default_kind: ErrorKind,
@@ -91,7 +90,7 @@ impl Error {
         timeout_message: &'static str,
     ) -> Self {
         let source = match source.downcast::<Self>() {
-            Ok(existing) => return existing.sanitized(),
+            Ok(existing) => return *existing,
             Err(source) => source,
         };
         #[cfg(feature = "reqwest")]
@@ -114,21 +113,9 @@ impl Error {
         Self::wrap(kind, message, source)
     }
 
-    #[cfg(feature = "reqwest")]
-    pub(crate) fn sanitized(mut self) -> Self {
-        if let Some(source) = self.source.take() {
-            self.source = crate::reqwest::sanitize_boxed_source(source);
-        }
-        self
-    }
-
-    #[cfg(not(feature = "reqwest"))]
-    fn sanitized(self) -> Self {
-        self
-    }
-
     /// Converts an arbitrary body error into [`Error`], preserving an existing [`Error`]'s
-    /// classification and message (with URL redaction) and classifying timeout causes as
+    /// classification and message, stripping URLs on direct `reqwest::Error` causes (covering all
+    /// in-crate transport and response-stream paths), and classifying timeout causes as
     /// [`ErrorKind::Timeout`].
     pub(crate) fn from_body_error<E>(error: E) -> Self
     where

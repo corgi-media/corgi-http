@@ -12,16 +12,16 @@
 //!
 //! - Marking header values with [`http::HeaderValue::set_sensitive`]`(true)` hides them in
 //!   [`http::HeaderMap`] `Debug` output and disables HTTP/2 header indexing.
-//! - [`UriBuilder`] omits query parameters in `Debug`, [`Body`] and `json::JsonError` omit raw
-//!   payload bytes in `Debug`, and default JSON decode errors report only error category, line, and
-//!   column.
+//! - [`UriBuilder`] omits query parameters in `Debug`, and [`Body`] and `json::JsonError::Status`
+//!   omit raw payload bytes in `Debug`.
 //! - `Debug` output for a raw [`Request`] or [`http::Uri`] includes the path and query. A
 //!   [`UriBuilder`] still shows its path, which can contain credentials. For request logs, record
-//!   the method, an application-defined endpoint template, and the response status.
+//!   the method, the [`EndpointTemplate`] extension (populated from [`Endpoint::path_template`]
+//!   on `execute`), and the response status.
 //! - Redirects followed inside the underlying client bypass this client's middleware, including
 //!   destination validation. For credentials in paths or queries, disable automatic redirects
-//!   and `Referer` forwarding in the underlying client (for example with
-//!   `reqwest::ClientBuilder::redirect` and `reqwest::ClientBuilder::referer`).
+//!   and `Referer` forwarding in the underlying client (for example via `reqwest::client_builder()`
+//!   or `reqwest::ClientBuilder::redirect` and `reqwest::ClientBuilder::referer`).
 //!
 //! # Features
 //!
@@ -31,7 +31,7 @@
 //! |---|---|
 //! | `json` | `json::Api`, `json::StdApi`, and request and response helpers |
 //! | `macros` | `#[derive(Endpoint)]` via `corgi_http::macros::Endpoint`. Enables `json` |
-//! | `reqwest` | Direct [`Transport`] implementation for `reqwest::Client` |
+//! | `reqwest` | Direct [`Transport`] implementation for `reqwest::Client` and `reqwest::client_builder` |
 //! | `hyper` | Direct [`Transport`] implementation for `hyper_util::client::legacy::Client` |
 //! | `tower` | Bidirectional adapters between [`Transport`] and `tower_service::Service` |
 
@@ -62,7 +62,7 @@ pub mod tower;
 pub use base_url::{BaseUrl, InvalidBaseUrl, InvalidRequestUri};
 pub use body::{Body, BodyDataStream};
 pub use client::Client;
-pub use endpoint::{DEFAULT_MAX_RESPONSE_BYTES, Endpoint};
+pub use endpoint::{DEFAULT_MAX_RESPONSE_BYTES, Endpoint, EndpointTemplate};
 pub use error::{BodyTooLarge, BoxError, CallError, Error, ErrorKind};
 pub use middleware::{Middleware, Stack};
 pub use response::ResponseExt;

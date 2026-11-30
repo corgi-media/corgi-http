@@ -13,7 +13,6 @@ use http::{Method, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 pub use serde_json::Error;
-pub use serde_json::error::Category;
 
 use crate::{Body, Request, UriBuilder};
 
@@ -35,63 +34,6 @@ pub trait Api {
     fn http_error(error: http::Error) -> Self::Error;
 }
 
-/// Redacted JSON serialization or deserialization diagnostic retaining only error [`Category`],
-/// line, and column so scalar values from upstream payloads do not leak into logs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CodecError {
-    category: Category,
-    line: usize,
-    column: usize,
-}
-
-impl CodecError {
-    /// General classification of the JSON failure.
-    #[must_use]
-    pub const fn category(&self) -> Category {
-        self.category
-    }
-
-    /// 1-based line number at which the failure occurred (`0` when unavailable).
-    #[must_use]
-    pub const fn line(&self) -> usize {
-        self.line
-    }
-
-    /// 1-based column number at which the failure occurred (`0` when unavailable).
-    #[must_use]
-    pub const fn column(&self) -> usize {
-        self.column
-    }
-}
-
-impl From<Error> for CodecError {
-    fn from(error: Error) -> Self {
-        Self {
-            category: error.classify(),
-            line: error.line(),
-            column: error.column(),
-        }
-    }
-}
-
-impl fmt::Display for CodecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self.category {
-            Category::Io => "io",
-            Category::Syntax => "syntax",
-            Category::Data => "data",
-            Category::Eof => "eof",
-        };
-        write!(
-            f,
-            "JSON {kind} error at line {} column {}",
-            self.line, self.column
-        )
-    }
-}
-
-impl core::error::Error for CodecError {}
-
 /// Ready-to-use default [`Api`] for lightweight plugins and callers that do not need a custom
 /// upstream error-body schema.
 #[derive(Debug, Clone, Copy, Default)]
@@ -106,9 +48,8 @@ pub enum JsonError {
         /// Buffered error response body. Debug formatting shows only its length.
         body: Bytes,
     },
-    /// Request JSON serialization or response JSON deserialization failed (redacted to category and
-    /// position).
-    Json(CodecError),
+    /// Request JSON serialization or response JSON deserialization failed.
+    Json(Error),
     /// Request URI or header construction failed.
     Http(http::Error),
 }
@@ -159,7 +100,7 @@ impl Api for StdApi {
     }
 
     fn json_error(error: Error) -> Self::Error {
-        JsonError::Json(CodecError::from(error))
+        JsonError::Json(error)
     }
 
     fn http_error(error: http::Error) -> Self::Error {

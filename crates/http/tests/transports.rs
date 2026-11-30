@@ -452,32 +452,20 @@ async fn erased_client_streams_non_sync_non_unpin_uploads_and_classifies_connect
 }
 
 #[tokio::test]
-async fn reqwest_redirect_errors_hide_nested_urls() {
-    let (addr, _) = spawn_echo_server().await;
-    let key = "redirect-test-key";
-    let redirect_client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        let cause = redirect_client
-            .get(format!("mailto:test@example.org?api_key={key}"))
-            .build()
-            .unwrap_err();
-        assert!(cause.url().is_some());
-        attempt.error(cause)
-    });
+async fn reqwest_client_builder_disables_redirects() {
+    let (addr, hits) = spawn_echo_server().await;
     let client = Client::new(
-        reqwest::Client::builder()
+        corgi_http::reqwest::client_builder()
             .no_proxy()
-            .redirect(policy)
             .build()
             .unwrap(),
     );
     let request = Request::get(format!("http://{addr}/redirect"))
         .body(Body::empty())
         .unwrap();
-    let error = client.send(request).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Transport);
-    assert!(!format!("{error:?}").contains(key));
-    assert!(core::error::Error::source(&error).is_none());
+    let response = client.send(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 async fn read_request_line(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
@@ -738,7 +726,7 @@ async fn tower_service_and_transport_round_trip_with_readiness() {
 }
 
 #[tokio::test]
-async fn tower_timeout_typed_io_timeout_and_wrapped_reqwest_url_redaction() {
+async fn tower_timeout_typed_io_timeout_and_direct_reqwest_url_stripping() {
     use core::time::Duration;
     use tower::timeout::Timeout;
 
@@ -854,8 +842,8 @@ async fn tower_timeout_typed_io_timeout_and_wrapped_reqwest_url_redaction() {
     assert_eq!(lookalike_err.kind(), ErrorKind::Transport);
     assert!(lookalike_err.downcast_ref::<Elapsed>().is_some());
 
-    // 4. Wrapped `reqwest::Error` carrying a URL is redacted in both `ServiceTransport` and `Body`,
-    //    while safe causes without a URL remain downcastable.
+    // 4. Direct `reqwest::Error` causes strip URLs, while wrapped causes keep their source chain
+    //    intact for diagnostics.
     let secret = "wrapped-reqwest-secret";
     let builder_client = reqwest::Client::builder().no_proxy().build().unwrap();
     let make_url_reqwest_err = || {
@@ -887,8 +875,7 @@ async fn tower_timeout_typed_io_timeout_and_wrapped_reqwest_url_redaction() {
         .unwrap_err();
     assert_eq!(svc_err.kind(), ErrorKind::Transport);
     assert_eq!(svc_err.to_string(), "tower service call failed");
-    assert_error_chain_redacts(&svc_err, secret);
-    assert!(core::error::Error::source(&svc_err).is_none());
+    assert!(svc_err.downcast_ref::<Wrapped<reqwest::Error>>().is_some());
 
     struct SingleErrBody<E>(Option<E>);
     impl<E: Into<corgi_http::BoxError> + Unpin> http_body::Body for SingleErrBody<E> {
@@ -909,35 +896,13 @@ async fn tower_timeout_typed_io_timeout_and_wrapped_reqwest_url_redaction() {
         .unwrap_err();
     assert_eq!(body_wrapped_err.kind(), ErrorKind::Body);
     assert_eq!(body_wrapped_err.to_string(), "body stream failed");
-    assert_error_chain_redacts(&body_wrapped_err, secret);
-    assert!(core::error::Error::source(&body_wrapped_err).is_none());
-
-    let io_other_url_err = Body::new(SingleErrBody(Some(std::io::Error::other(
-        make_url_reqwest_err(),
-    ))))
-    .bytes()
-    .await
-    .unwrap_err();
-    assert_eq!(io_other_url_err.kind(), ErrorKind::Body);
-    assert_error_chain_redacts(&io_other_url_err, secret);
-    assert!(core::error::Error::source(&io_other_url_err).is_none());
-
-    let safe_wrapped = Body::new(SingleErrBody(Some(Wrapped(
-        make_url_reqwest_err().without_url(),
-    ))))
-    .bytes()
-    .await
-    .unwrap_err();
-    assert_eq!(safe_wrapped.kind(), ErrorKind::Body);
     assert!(
-        safe_wrapped
+        body_wrapped_err
             .downcast_ref::<Wrapped<reqwest::Error>>()
             .is_some()
     );
 
-    // 5. Causes already wrapped inside `corgi_http::Error` preserve kind and message while
-    //    stripping direct `reqwest::Error` URLs or dropping un-redactable nested chains (both on
-    //    `Error::wrap` directly and when passed through `Body` / `ServiceTransport`).
+    // Direct `reqwest::Error` wrapped in `Error::wrap` strips its URL while keeping the cause.
     let direct_wrapped = Error::wrap(
         ErrorKind::Middleware,
         "prewrapped direct reqwest",
@@ -954,52 +919,7 @@ async fn tower_timeout_typed_io_timeout_and_wrapped_reqwest_url_redaction() {
     let stripped_cause = prewrapped_direct.downcast_ref::<reqwest::Error>().unwrap();
     assert!(stripped_cause.url().is_none());
 
-    let prewrapped_nested = Body::new(SingleErrBody(Some(Error::wrap(
-        ErrorKind::Middleware,
-        "prewrapped wrapped reqwest",
-        Wrapped(make_url_reqwest_err()),
-    ))))
-    .bytes()
-    .await
-    .unwrap_err();
-    assert_eq!(prewrapped_nested.kind(), ErrorKind::Middleware);
-    assert_eq!(prewrapped_nested.to_string(), "prewrapped wrapped reqwest");
-    assert_error_chain_redacts(&prewrapped_nested, secret);
-    assert!(core::error::Error::source(&prewrapped_nested).is_none());
-
-    let prewrapped_svc = tower::service_fn({
-        let builder_client = builder_client.clone();
-        move |_req: Request| {
-            let err = builder_client
-                .get(format!("mailto:user@example.org?api_key={secret}"))
-                .build()
-                .unwrap_err();
-            async move {
-                Err::<Response, tower::BoxError>(Box::new(Error::wrap(
-                    ErrorKind::Auth,
-                    "prewrapped service auth error",
-                    Wrapped(err),
-                )))
-            }
-        }
-    });
-    let prewrapped_svc_err = Client::new(ServiceTransport::new(prewrapped_svc))
-        .send(
-            Request::get("http://example.invalid/prewrapped")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(prewrapped_svc_err.kind(), ErrorKind::Auth);
-    assert_eq!(
-        prewrapped_svc_err.to_string(),
-        "prewrapped service auth error"
-    );
-    assert_error_chain_redacts(&prewrapped_svc_err, secret);
-    assert!(core::error::Error::source(&prewrapped_svc_err).is_none());
-
-    // 6. Deep alternating `io::Error::other` + wrapper chains visit each layer linearly.
+    // 5. Deep alternating `io::Error::other` + wrapper chains visit each layer linearly.
     #[derive(Debug)]
     struct CountingWrapper {
         calls: std::sync::Arc<core::sync::atomic::AtomicUsize>,
@@ -1031,11 +951,10 @@ async fn tower_timeout_typed_io_timeout_and_wrapped_reqwest_url_redaction() {
         .bytes()
         .await
         .unwrap_err();
-    assert_error_chain_redacts(&deep_err, secret);
-    assert!(core::error::Error::source(&deep_err).is_none());
+    assert!(core::error::Error::source(&deep_err).is_some());
     assert_eq!(
         source_calls.load(core::sync::atomic::Ordering::Relaxed),
-        12,
-        "6 wrapper layers across timeout check + URL check must each be visited once per pass"
+        6,
+        "6 wrapper layers across timeout check must each be visited once"
     );
 }

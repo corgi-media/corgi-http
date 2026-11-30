@@ -120,7 +120,7 @@ impl Body {
     ///
     /// # Errors
     ///
-    /// Fails with [`ErrorKind::InvalidRequest`] (wrapping [`json::CodecError`](crate::json::CodecError))
+    /// Fails with [`ErrorKind::InvalidRequest`] (wrapping [`json::Error`](crate::json::Error))
     /// if JSON serialization fails.
     #[cfg(feature = "json")]
     pub fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<Self, Error> {
@@ -128,7 +128,7 @@ impl Body {
             Error::wrap(
                 ErrorKind::InvalidRequest,
                 "failed to serialize JSON request body",
-                crate::json::CodecError::from(err),
+                err,
             )
         })
     }

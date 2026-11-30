@@ -11,11 +11,11 @@ use std::fmt;
 
 use corgi_http::bytes::Bytes;
 use corgi_http::http::{Method, StatusCode};
-use corgi_http::json::{self, Category, CodecError, JsonError, StdApi};
+use corgi_http::json::{self, JsonError, StdApi};
 use corgi_http::macros::Endpoint;
 use corgi_http::{
-    Body, BodyTooLarge, CallError, Endpoint as EndpointTrait, Error, ErrorKind, Request, Response,
-    ResponseExt, Transport, UriBuilder,
+    Body, BodyTooLarge, CallError, Client, Endpoint as EndpointTrait, EndpointTemplate, Error,
+    ErrorKind, Middleware, Request, Response, ResponseExt, Transport, UriBuilder,
 };
 use serde::{Deserialize, Serialize};
 
@@ -411,52 +411,32 @@ async fn executes_default_std_api_custom_sdk_api_and_enforces_byte_limit() {
         other => panic!("unexpected error: {other:?}"),
     }
 
-    const JSON_SECRET: &str = "secret-key";
     let mismatched_json = StubTransport {
         status: StatusCode::OK,
-        payload: br#"{"id":"secret-key","title":"X"}"#,
+        payload: br#"{"id":"bad-id","title":"X"}"#,
     };
 
-    // Default `StdApi` redacts scalar values from `Debug` and every `source()` node.
+    // Default `StdApi` preserves the full `serde_json::Error` diagnostic.
     let std_err = mismatched_json.execute(&GetStdItem).await.unwrap_err();
-    assert!(!format!("{std_err:?}").contains(JSON_SECRET));
-    assert!(!std_err.to_string().contains(JSON_SECRET));
-    let mut current = core::error::Error::source(&std_err);
-    let mut saw_source = false;
-    while let Some(cause) = current {
-        saw_source = true;
-        assert!(!format!("{cause:?}").contains(JSON_SECRET));
-        assert!(!cause.to_string().contains(JSON_SECRET));
-        current = cause.source();
-    }
-    assert!(saw_source);
     match std_err {
-        CallError::Endpoint(JsonError::Json(codec)) => {
-            assert_eq!(codec.category(), Category::Data);
-            assert_eq!(codec.line(), 1);
-            assert!(codec.column() > 0);
+        CallError::Endpoint(JsonError::Json(err)) => {
+            assert!(err.is_data());
+            assert_eq!(err.line(), 1);
+            assert!(err.to_string().contains("invalid type"));
         }
         other => panic!("unexpected error: {other:?}"),
     }
 
-    // `ResponseExt::json()` shares the same redacted `CodecError` diagnostic.
+    // `ResponseExt::json()` preserves the full `serde_json::Error` cause.
     let raw_resp = mismatched_json
         .send(GetStdItem.request().unwrap())
         .await
         .unwrap();
     let ext_err = raw_resp.json::<Item>().await.unwrap_err();
     assert_eq!(ext_err.kind(), ErrorKind::Body);
-    assert!(!format!("{ext_err:?}").contains(JSON_SECRET));
-    assert!(!ext_err.to_string().contains(JSON_SECRET));
-    let mut current = core::error::Error::source(&ext_err);
-    while let Some(cause) = current {
-        assert!(!format!("{cause:?}").contains(JSON_SECRET));
-        assert!(!cause.to_string().contains(JSON_SECRET));
-        current = cause.source();
-    }
-    let codec = ext_err.downcast_ref::<CodecError>().unwrap();
-    assert_eq!(codec.category(), Category::Data);
-    assert_eq!(codec.line(), 1);
+    let raw_json_err = ext_err.downcast_ref::<json::Error>().unwrap();
+    assert!(raw_json_err.is_data());
+    assert_eq!(raw_json_err.line(), 1);
 
     // Custom `json::Api` continues to receive the raw `serde_json::Error`.
     match mismatched_json.execute(&ep).await.unwrap_err() {
@@ -464,7 +444,7 @@ async fn executes_default_std_api_custom_sdk_api_and_enforces_byte_limit() {
         other => panic!("unexpected error: {other:?}"),
     }
 
-    // Handwritten `Request` + `Body::json` encodes in-memory JSON and redacts serialization errors.
+    // Handwritten `Request` + `Body::json` encodes in-memory JSON and preserves serialization errors.
     let encoded_req = Request::post(
         UriBuilder::new("/items/")
             .segment(&42u32)
@@ -478,25 +458,109 @@ async fn executes_default_std_api_custom_sdk_api_and_enforces_byte_limit() {
         br#"{"title":"Arrival"}"#
     );
 
-    struct SecretFailSerialize;
-    impl Serialize for SecretFailSerialize {
+    struct FailSerialize;
+    impl Serialize for FailSerialize {
         fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-            Err(serde::ser::Error::custom(JSON_SECRET))
+            Err(serde::ser::Error::custom("custom serialize failure"))
         }
     }
 
-    let ser_err = Body::json(&SecretFailSerialize).unwrap_err();
+    let ser_err = Body::json(&FailSerialize).unwrap_err();
     assert_eq!(ser_err.kind(), ErrorKind::InvalidRequest);
-    assert!(!format!("{ser_err:?}").contains(JSON_SECRET));
-    assert!(!ser_err.to_string().contains(JSON_SECRET));
-    let mut current = core::error::Error::source(&ser_err);
-    while let Some(cause) = current {
-        assert!(!format!("{cause:?}").contains(JSON_SECRET));
-        assert!(!cause.to_string().contains(JSON_SECRET));
-        current = cause.source();
+    let raw_ser_err = ser_err.downcast_ref::<json::Error>().unwrap();
+    assert!(raw_ser_err.is_data());
+    assert!(raw_ser_err.to_string().contains("custom serialize failure"));
+}
+
+#[tokio::test]
+async fn endpoints_attach_path_template_extension_through_client_middleware() {
+    struct CaptureTemplate(std::sync::Arc<std::sync::Mutex<Option<EndpointTemplate>>>);
+
+    impl Transport for CaptureTemplate {
+        async fn send(&self, request: Request) -> Result<Response, Error> {
+            *self.0.lock().unwrap() = request.extensions().get::<EndpointTemplate>().copied();
+            Ok(http::Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Body::empty())
+                .unwrap())
+        }
     }
+
+    struct RecordTemplateMiddleware(std::sync::Arc<std::sync::Mutex<Option<EndpointTemplate>>>);
+
+    impl Middleware for RecordTemplateMiddleware {
+        async fn handle<T: Transport>(
+            &self,
+            request: Request,
+            next: &T,
+        ) -> Result<Response, Error> {
+            *self.0.lock().unwrap() = request.extensions().get::<EndpointTemplate>().copied();
+            next.send(request).await
+        }
+    }
+
+    struct HandwrittenTemplated;
+
+    impl EndpointTrait for HandwrittenTemplated {
+        type Output = ();
+        type Error = JsonError;
+
+        fn path_template(&self) -> Option<EndpointTemplate> {
+            Some(EndpointTemplate::new("/custom/{id}"))
+        }
+
+        fn request(&self) -> Result<Request, Self::Error> {
+            json::request::<StdApi>(Method::GET, UriBuilder::new("/custom/42"), None)
+        }
+
+        fn parse(&self, response: Response<Bytes>) -> Result<Self::Output, Self::Error> {
+            json::parse_response::<StdApi, ()>(response)
+        }
+    }
+
     assert_eq!(
-        ser_err.downcast_ref::<CodecError>().unwrap().category(),
-        Category::Data
+        GetConfig.path_template(),
+        Some(EndpointTemplate::new("/configuration"))
     );
+    assert_eq!(
+        GetEncodedFile {
+            id: 1,
+            download: false,
+        }
+        .path_template(),
+        Some(EndpointTemplate::new("/files/my%20item%3Fv1/{id}"))
+    );
+    assert_eq!(
+        HandwrittenMovie {
+            id: 1,
+            language: None,
+        }
+        .path_template(),
+        None
+    );
+    assert_eq!(
+        HandwrittenTemplated.path_template(),
+        Some(EndpointTemplate::new("/custom/{id}"))
+    );
+
+    let seen_by_transport = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen_by_middleware = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let client = Client::new(CaptureTemplate(std::sync::Arc::clone(&seen_by_transport))).with(
+        RecordTemplateMiddleware(std::sync::Arc::clone(&seen_by_middleware)),
+    );
+
+    client.execute(&GetConfig).await.unwrap();
+    let derived_tpl = seen_by_middleware.lock().unwrap().unwrap();
+    assert_eq!(derived_tpl.as_str(), "/configuration");
+    assert_eq!(derived_tpl.to_string(), "/configuration");
+    assert_eq!(*seen_by_transport.lock().unwrap(), Some(derived_tpl));
+
+    client.execute(&HandwrittenTemplated).await.unwrap();
+    let custom_tpl = seen_by_middleware.lock().unwrap().unwrap();
+    assert_eq!(custom_tpl.as_str(), "/custom/{id}");
+    assert_eq!(*seen_by_transport.lock().unwrap(), Some(custom_tpl));
+
+    client.send(GetConfig.request().unwrap()).await.unwrap();
+    assert_eq!(*seen_by_middleware.lock().unwrap(), None);
+    assert_eq!(*seen_by_transport.lock().unwrap(), None);
 }
