@@ -82,3 +82,8 @@ Rejected: Storing `FromUtf8Error` as the cause of a text decoding failure.
 Decision: Support optional `with = path::to::fn` on `#[endpoint(path)]` and `#[endpoint(query)]` fields in `corgi-http-macros`, passing `&Field` for `path` and `&T` (or projecting `Some(&T)` and omitting `None` on `Option<T>`) for `query` before encoding via `UriBuilder`.
 Reason: Function paths parse without `syn/full`, avoid immediate-closure lints, and let credential types omit `Display` so accidental formatting fails at compile time without a parallel `Encode` trait.
 Rejected: Accepting arbitrary closure expressions in `with`, introducing a public URI encoding trait overlapping `Display` on references, or handwriting `Endpoint` on authenticated endpoints.
+
+## 2026-11-30 Require unique request header bindings in Endpoint derive
+Decision: Reject multiple fields that bind the same case-insensitive header name. Point the diagnostic at the later binding. Handwritten endpoints can set repeated values through `http::HeaderMap`.
+Reason: Each generated field calls `HeaderMap::insert`. Duplicate bindings previously made the effective value depend on field order and on whether an optional field was set.
+Rejected: Appending implicitly, which would change request semantics for headers that permit only one value.

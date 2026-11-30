@@ -111,7 +111,7 @@ enum FieldRole {
     Query(ParamSpec),
     QueryMany(Option<LitStr>),
     QueryCsv(Option<LitStr>),
-    Header { name: String, sensitive: bool },
+    Header { name: LitStr, sensitive: bool },
     Body,
 }
 
@@ -152,7 +152,7 @@ impl Parse for FieldRole {
                 }
             }
             return Ok(Self::Header {
-                name: normalized,
+                name: LitStr::new(&normalized, name.span()),
                 sensitive,
             });
         }
@@ -415,6 +415,7 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
     }
 
     let api = &spec.api;
+    let mut header_names = HashSet::new();
     let mut header_statements = Vec::new();
     let mut body_expr: Option<TokenStream2> = None;
 
@@ -475,6 +476,13 @@ fn expand(input: &DeriveInput) -> Result<TokenStream2> {
                 name: hname,
                 sensitive,
             }) => {
+                if !header_names.insert(hname.value()) {
+                    let header = hname.value();
+                    return Err(Error::new(
+                        hname.span(),
+                        format!("multiple fields bind request header `{header}`"),
+                    ));
+                }
                 let mut_kw = sensitive.then(|| quote!(mut));
                 let mark_sensitive = sensitive.then(|| quote!(hv.set_sensitive(true);));
                 header_statements.push(if is_option_type(pf.ty) {

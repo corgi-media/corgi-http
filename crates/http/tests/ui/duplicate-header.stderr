@@ -1,0 +1,5 @@
+error: multiple fields bind request header `x-trace-id`
+ --> tests/ui/duplicate-header.rs:8:25
+  |
+8 |     #[endpoint(header = "x-trace-id")]
+  |                         ^^^^^^^^^^^^

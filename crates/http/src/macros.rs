@@ -59,7 +59,8 @@
 //!   single `Display` value or `Option<T>` request header (`authorization`,
 //!   `proxy-authorization`, `cookie`, `set-cookie`, and `x-api-key` are marked sensitive
 //!   automatically via [`http::HeaderValue::set_sensitive`], hiding their values in `HeaderMap`
-//!   `Debug` output and disabling HTTP/2 header indexing).
+//!   `Debug` output and disabling HTTP/2 header indexing). Each header name may bind to only one
+//!   field, regardless of letter case. Use a handwritten endpoint for repeated header values.
 //! - `#[endpoint(body)]`: at most one `serde::Serialize` field encoded as `application/json`.
 //!
 //! Optional query and header fields are detected syntactically from an `Option<...>` type path
