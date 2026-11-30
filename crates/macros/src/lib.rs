@@ -133,8 +133,9 @@ impl Parse for FieldRole {
         if role == "header" {
             input.parse::<Token![=]>()?;
             let name: LitStr = input.parse()?;
-            let normalized = validate_and_lowercase_header(&name)?;
-            let mut sensitive = is_default_sensitive_header(&normalized);
+            let normalized = http::HeaderName::from_bytes(name.value().as_bytes())
+                .map_err(|_| Error::new(name.span(), "invalid HTTP header name"))?;
+            let mut sensitive = is_default_sensitive_header(normalized.as_str());
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
                 if !input.is_empty() {
@@ -152,7 +153,7 @@ impl Parse for FieldRole {
                 }
             }
             return Ok(Self::Header {
-                name: LitStr::new(&normalized, name.span()),
+                name: LitStr::new(normalized.as_str(), name.span()),
                 sensitive,
             });
         }
@@ -229,35 +230,6 @@ fn parse_optional_key(input: ParseStream<'_>) -> Result<Option<LitStr>> {
         return Err(input.error("unexpected trailing tokens in #[endpoint(...)]"));
     }
     Ok(key)
-}
-
-fn validate_and_lowercase_header(lit: &LitStr) -> Result<String> {
-    let val = lit.value();
-    if val.is_empty()
-        || !val.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-    {
-        return Err(Error::new(lit.span(), "invalid HTTP header name"));
-    }
-    Ok(val.to_ascii_lowercase())
 }
 
 enum TemplatePart {
@@ -691,4 +663,21 @@ fn is_option_type(ty: &Type) -> bool {
                             && matches!(args.args.first(), Some(GenericArgument::Type(_)))
                 )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use proc_macro2::Span;
+    use quote::quote;
+    use syn::LitStr;
+
+    use super::FieldRole;
+
+    #[test]
+    fn rejects_header_names_that_exceed_the_http_limit() {
+        let name = LitStr::new(&"x".repeat(1 << 16), Span::call_site());
+        let result = syn::parse2::<FieldRole>(quote!(header = #name));
+
+        assert!(matches!(result, Err(error) if error.to_string() == "invalid HTTP header name"));
+    }
 }

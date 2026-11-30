@@ -87,3 +87,8 @@ Rejected: Accepting arbitrary closure expressions in `with`, introducing a publi
 Decision: Reject multiple fields that bind the same case-insensitive header name. Point the diagnostic at the later binding. Handwritten endpoints can set repeated values through `http::HeaderMap`.
 Reason: Each generated field calls `HeaderMap::insert`. Duplicate bindings previously made the effective value depend on field order and on whether an optional field was set.
 Rejected: Appending implicitly, which would change request semantics for headers that permit only one value.
+
+## 2026-11-30 Validate derived header names with the HTTP parser
+Decision: Use the workspace `http` dependency in the proc macro to validate and normalize header names during expansion.
+Reason: The shared parser enforces the same name limits as the HTTP types that the expanded code uses.
+Rejected: Keeping a separate header syntax check in the proc macro.

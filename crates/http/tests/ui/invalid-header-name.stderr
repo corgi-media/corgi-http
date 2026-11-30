@@ -1,0 +1,5 @@
+error: invalid HTTP header name
+ --> tests/ui/invalid-header-name.rs:6:25
+  |
+6 |     #[endpoint(header = "X Trace")]
+  |                         ^^^^^^^^^

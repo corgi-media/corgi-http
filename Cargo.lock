@@ -65,6 +65,7 @@ dependencies = [
 name = "corgi-http-macros"
 version = "0.1.0"
 dependencies = [
+ "http",
  "proc-macro2",
  "quote",
  "syn",
