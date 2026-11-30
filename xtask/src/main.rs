@@ -173,7 +173,7 @@ fn deny(root: &Path, strict: bool) -> Result<(), String> {
         eprintln!("xtask: [skipped] cargo-deny is not installed");
         return Ok(());
     }
-    run(cargo(root).args(["deny", "check", "licenses", "bans"]))
+    run(cargo(root).args(["deny", "--all-features", "check"]))
 }
 
 fn msrv(root: &Path) -> Result<(), String> {
