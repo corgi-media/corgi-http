@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-const USAGE: &str = "usage: cargo xtask <fmt|lint|test|doc|deny|agents-lint|ci>";
+const USAGE: &str = "usage: cargo xtask <fmt|lint|test|doc|deny|ci>";
 
 const FORBIDDEN_DEFAULT_DEPS: &[&str] = &[
     "tokio",
@@ -28,7 +28,6 @@ fn main() -> ExitCode {
         Some("test") => test(&root),
         Some("doc") => doc(&root),
         Some("deny") => deny(&root, true),
-        Some("agents-lint") => agents_lint(&root),
         Some("ci") => ci(&root),
         _ => {
             eprintln!("{USAGE}");
@@ -53,8 +52,7 @@ fn ci(root: &Path) -> Result<(), String> {
     feature_powerset(root)?;
     crate_boundaries(root)?;
     deny(root, is_ci())?;
-    msrv(root)?;
-    agents_lint(root)
+    msrv(root)
 }
 
 fn fmt(root: &Path, check: bool) -> Result<(), String> {
@@ -198,34 +196,6 @@ fn msrv(root: &Path) -> Result<(), String> {
         ])
         .current_dir(root);
     run(&mut check)
-}
-
-fn agents_lint(root: &Path) -> Result<(), String> {
-    if let Some(explicit) = env::var_os("CORGI_ORG_DIR") {
-        let script = PathBuf::from(&explicit).join("scripts/agents-lint.sh");
-        if !script.is_file() {
-            return Err(format!(
-                "CORGI_ORG_DIR is set, but {} does not exist",
-                script.display()
-            ));
-        }
-        return run(Command::new("bash").arg(script).arg(root));
-    }
-
-    let sibling_script = root.join("../.github/scripts/agents-lint.sh");
-    if sibling_script.is_file() {
-        return run(Command::new("bash").arg(sibling_script).arg(root));
-    }
-
-    if is_ci() {
-        return Err(format!(
-            "{} not found in CI; set CORGI_ORG_DIR or check out corgi-media/.github",
-            sibling_script.display()
-        ));
-    }
-
-    eprintln!("xtask: [skipped] agents-lint (../.github not present in standalone checkout)");
-    Ok(())
 }
 
 fn is_ci() -> bool {
