@@ -20,10 +20,12 @@
 ## Organization rules
 
 <!-- BEGIN CORGI-ORG-RULES -->
+
 - Keep organization dependencies one-way: `corgi-media` -> `corgi-tmdb` -> `corgi-http` (and `corgi-media` -> `corgi-http`). If downstream needs a new upstream contract, propose the smallest upstream change first.
 - Use registry versions in downstream `Cargo.toml` manifests and publish upstream crates before their dependents.
 - Write all repository files (including `AGENTS.md` and `.agents/`), logs, error messages, and commits in plain, concise technical English. Pair each `README.md` and `docs/` page with a concise Simplified Chinese (`*.zh-CN.md`) translation using matching heading levels. Keep replies concise, technical, and in the user's language; skip filler.
 - Follow the organization [glossary](https://github.com/corgi-media/.github/blob/main/.agents/glossary.md) (local: `../.github/.agents/glossary.md`) for public names and translations. Preserve upstream API paths and wire keys. Never reference other media server projects.
 - Use Conventional Commits. Never commit, tag, create remotes, or push unless explicitly requested.
 - Report only checks actually run and their results, noting any skipped checks. Never leak session or prompt history into code comments, commits, or PR prose.
+
 <!-- END CORGI-ORG-RULES -->
