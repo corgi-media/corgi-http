@@ -3,7 +3,7 @@
 - Handwritten endpoints, generated clients, and the derive share the same public primitives. Use `http::Request<Body>` and `http::Response<Body>` throughout.
 - Keep the default and SDK feature sets (`json`, `macros`, `tower`) independent of async runtimes and HTTP clients. Public async trait methods return `impl Future + Send`.
 - Expose typed values and errors; keep `serde_json::Value`, string errors, and unstable third-party types out of public contracts. Record the use case and compatibility cost of any new public trait; for a trait with one implementation, identify a concrete external implementer. Give each concept one construction path, name features after the top-level module they enable, and document feature implications and proc-macro re-exports.
-- Before changing a public signature or adding a base dependency, record the use case and impact on callers, SDKs, and code generators in [contract decisions](.agents/decisions.md).
+- Before changing a public signature or adding a base dependency, record the use case and impact on callers, SDKs, and code generators in [contract decisions](.agents/decisions.md). If the user has not authorized the record update, propose the entry and wait for approval before changing the contract.
 
 ## Checks
 
@@ -21,6 +21,7 @@
 
 <!-- BEGIN CORGI-ORG-RULES -->
 
+- Create, edit, move, or delete any `AGENTS.md` or content under `.agents/` only when the user explicitly requests those changes. Otherwise, propose improvements separately.
 - Keep organization dependencies one-way: `corgi-media` -> `corgi-tmdb` -> `corgi-http` (and `corgi-media` -> `corgi-http`). If downstream needs a new upstream contract, propose the smallest upstream change first.
 - Use registry versions in downstream `Cargo.toml` manifests and publish upstream crates before their dependents.
 - Prefer documented public APIs and stable contracts over upstream implementation details. Document known upstream defects and limitations, and leave them to upstream unless their impact materially compromises security, correctness, reliability, or interoperability.
