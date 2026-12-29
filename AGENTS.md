@@ -23,6 +23,8 @@
 
 - Keep organization dependencies one-way: `corgi-media` -> `corgi-tmdb` -> `corgi-http` (and `corgi-media` -> `corgi-http`). If downstream needs a new upstream contract, propose the smallest upstream change first.
 - Use registry versions in downstream `Cargo.toml` manifests and publish upstream crates before their dependents.
+- Prefer documented public APIs and stable contracts over upstream implementation details. Document known upstream defects and limitations, and leave them to upstream unless their impact materially compromises security, correctness, reliability, or interoperability.
+- Keep necessary upstream workarounds minimal, isolated, documented, and removable. Do not introduce disproportionate complexity or enforce guarantees beyond upstream contracts in production code or tests.
 - Write all repository files (including `AGENTS.md` and `.agents/`), logs, error messages, and commits in plain, concise technical English. Pair each `README.md` and `docs/` page with a concise Simplified Chinese (`*.zh-CN.md`) translation using matching heading levels. Keep replies concise, technical, and in the user's language; skip filler.
 - Follow the organization [glossary](https://github.com/corgi-media/.github/blob/main/.agents/glossary.md) (local: `../.github/.agents/glossary.md`) for public names and translations. Preserve upstream API paths and wire keys. Never reference other media server projects.
 - Name test files, modules, and functions by feature, behavior, platform, or scenario. Never encode review finding IDs, remediation rounds, task IDs, or development batches in test names.
